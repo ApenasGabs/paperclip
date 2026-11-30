@@ -125,6 +125,15 @@ import {
   evaluateIssueRewakeThrottle,
   isThrottleCandidateIssueRewake,
 } from "../issue-rewake-throttle.js";
+import {
+  buildIssueRunLimitComment,
+  evaluateIssueRunLimit,
+  isIssueRunLimitCandidateWake,
+  ISSUE_RUN_LIMIT_ACTIVITY_ACTION,
+  ISSUE_RUN_LIMIT_REASON,
+  issueRunLimitCountSince,
+  parseIssueRunLimitPolicy,
+} from "../issue-run-limit.js";
 import { logActivity } from "../activity-log.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../issue-dependency-wakeups.js";
 import {
@@ -3927,6 +3936,129 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 .where(eq(agents.id, agentId));
             }
             return { kind: "skipped" as const };
+          }
+
+          // GH #17: bound how many runs one agent starts for the same issue in
+          // a rolling window, even when every run makes visible progress.
+          const issueRunLimitPolicy = parseIssueRunLimitPolicy(
+            parseObject(agent.runtimeConfig).heartbeat,
+          );
+          if (
+            issueRunLimitPolicy.maxRunsPerIssue !== null &&
+            isIssueRunLimitCandidateWake({
+              requestedByActorType: opts.requestedByActorType ?? null,
+            })
+          ) {
+            const limitNow = new Date();
+            const [lastPause] = await tx
+              .select({ createdAt: activityLog.createdAt })
+              .from(activityLog)
+              .where(
+                and(
+                  eq(activityLog.companyId, agent.companyId),
+                  eq(activityLog.entityType, "issue"),
+                  eq(activityLog.entityId, issue.id),
+                  eq(activityLog.action, ISSUE_RUN_LIMIT_ACTIVITY_ACTION),
+                  eq(activityLog.agentId, agentId),
+                ),
+              )
+              .orderBy(desc(activityLog.createdAt))
+              .limit(1);
+            const countSince = issueRunLimitCountSince({
+              now: limitNow,
+              windowSec: issueRunLimitPolicy.windowSec,
+              lastPausedAt: lastPause?.createdAt ?? null,
+            });
+            const [runCountRow] = await tx
+              .select({ total: sql<number>`count(*)::integer` })
+              .from(heartbeatRuns)
+              .where(
+                and(
+                  eq(heartbeatRuns.companyId, agent.companyId),
+                  eq(heartbeatRuns.agentId, agentId),
+                  gte(heartbeatRuns.startedAt, countSince),
+                  notInArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
+                  sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+                ),
+              );
+            const issueRunLimit = evaluateIssueRunLimit({
+              policy: issueRunLimitPolicy,
+              observedRuns: Number(runCountRow?.total ?? 0),
+            });
+            if (issueRunLimit.blocked) {
+              if (executionWaitRequestId && executionBlocker) {
+                continuationWait = { reason: ISSUE_RUN_LIMIT_REASON,
+                  message: "The agent has reached its run limit for this issue. Your message is saved until work can resume." };
+                return deferBlockedExecution(executionBlocker);
+              }
+              await tx
+                .update(issues)
+                .set({
+                  status: "blocked",
+                  checkoutRunId: null,
+                  executionRunId: null,
+                  executionAgentNameKey: null,
+                  executionLockedAt: null,
+                  updatedAt: limitNow,
+                })
+                .where(eq(issues.id, issue.id));
+              await tx.insert(issueComments).values({
+                companyId: issue.companyId,
+                issueId: issue.id,
+                body: buildIssueRunLimitComment({
+                  issueLabel: formatIssueIdentifierLink(issue.identifier, issue.id),
+                  agentName: agent.name,
+                  observed: issueRunLimit.observed,
+                  limit: issueRunLimit.limit,
+                  windowSec: issueRunLimit.windowSec,
+                }),
+                createdAt: limitNow,
+                updatedAt: limitNow,
+              });
+              await tx.insert(agentWakeupRequests).values({
+                ...durableReceiptFields,
+                companyId: agent.companyId,
+                agentId,
+                source,
+                triggerDetail,
+                reason: ISSUE_RUN_LIMIT_REASON,
+                payload: {
+                  ...(payload ?? {}),
+                  issueId,
+                  heartbeatSkip: {
+                    reason: ISSUE_RUN_LIMIT_REASON,
+                    requestedReason: reason,
+                    observed: issueRunLimit.observed,
+                    limit: issueRunLimit.limit,
+                    windowSec: issueRunLimit.windowSec,
+                  },
+                },
+                status: "skipped",
+                requestedByActorType: opts.requestedByActorType ?? null,
+                requestedByActorId: opts.requestedByActorId ?? null,
+                idempotencyKey: opts.idempotencyKey ?? null,
+                finishedAt: limitNow,
+              });
+              await logActivity(tx as unknown as Db, {
+                companyId: issue.companyId,
+                actorType: "system",
+                actorId: "system",
+                agentId,
+                runId: null,
+                action: ISSUE_RUN_LIMIT_ACTIVITY_ACTION,
+                entityType: "issue",
+                entityId: issue.id,
+                details: {
+                  observed: issueRunLimit.observed,
+                  limit: issueRunLimit.limit,
+                  windowSec: issueRunLimit.windowSec,
+                  requestedReason: reason,
+                  source,
+                  triggerDetail,
+                },
+              });
+              return { kind: "skipped" as const };
+            }
           }
 
           const explicitContinuation = await admitExplicitNativeContinuation({
