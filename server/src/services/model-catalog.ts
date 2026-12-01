@@ -6,6 +6,7 @@ import {
   parseModelTierOverrides,
   type CatalogModel,
   type ModelCatalogEntry,
+  type ModelPricing,
   type ModelStage,
   type ModelTier,
   type ModelTierOverrides,
@@ -13,6 +14,8 @@ import {
 } from "@paperclipai/shared";
 import { listAdapterModels } from "../adapters/index.js";
 import { lookupRateCard, type RateCardProvider } from "./model-rate-cards.js";
+import { listOpenRouterPricing, openRouterPricingKey, type OpenRouterPrice } from "./openrouter-models.js";
+import { logger } from "../middleware/logger.js";
 
 /** Coding-agent adapters whose model lists feed the catalog, with the provider and generation method they run. */
 const CATALOG_SOURCES: Array<{ adapterType: string; provider: RateCardProvider; method: string }> = [
@@ -28,13 +31,30 @@ function stageFor(modelId: string): ModelStage {
   return "stable";
 }
 
+/**
+ * Reviewed rate cards win; OpenRouter list prices fill gaps for models the
+ * cards do not cover yet (new generations, renamed models).
+ */
+export function catalogPricing(
+  provider: RateCardProvider,
+  modelId: string,
+  openRouterPrices: Map<string, OpenRouterPrice> = new Map(),
+): { pricing: ModelPricing; source: string } | null {
+  const card = lookupRateCard(provider, modelId);
+  if (card) {
+    return { pricing: { inputPerMTok: Number(card.rates[0]), outputPerMTok: Number(card.rates[3]) }, source: `rate card ${card.version}` };
+  }
+  const listed = openRouterPrices.get(openRouterPricingKey(provider, modelId));
+  return listed ? { pricing: listed.pricing, source: `OpenRouter list price for ${listed.openRouterId}` } : null;
+}
+
 export function toCatalogModel(
   provider: RateCardProvider,
   method: string,
   model: { id: string; label: string },
   discoveredAt: string,
+  openRouterPrices?: Map<string, OpenRouterPrice>,
 ): CatalogModel {
-  const card = lookupRateCard(provider, model.id);
   return {
     id: model.id,
     displayName: model.label || model.id,
@@ -47,7 +67,7 @@ export function toCatalogModel(
     stage: stageFor(model.id),
     deprecated: false,
     discoveredAt,
-    pricing: card ? { inputPerMTok: Number(card.rates[0]), outputPerMTok: Number(card.rates[3]) } : null,
+    pricing: catalogPricing(provider, model.id, openRouterPrices)?.pricing ?? null,
   };
 }
 
@@ -68,17 +88,25 @@ export function mergeTierOverrides(
 export function buildModelCatalogEntries(
   models: CatalogModel[],
   overrides: Map<string, { tier: ModelTier; source: ModelTierOverrideSource }>,
+  openRouterPrices?: Map<string, OpenRouterPrice>,
 ): ModelCatalogEntry[] {
   const tiers = Object.fromEntries([...overrides].map(([modelId, entry]) => [modelId, entry.tier]));
   const classifications = new Map(classifyModels(models, tiers).map((entry) => [`${entry.provider}:${entry.modelId}`, entry]));
-  return models.map((model) => ({
-    model,
-    classification: classifications.get(`${model.provider}:${model.id}`) ?? null,
-    override: overrides.get(model.id) ?? null,
-  }));
+  return models.map((model) => {
+    let classification = classifications.get(`${model.provider}:${model.id}`) ?? null;
+    // Record where the price came from so a price-decided tier can be audited.
+    if (classification && (classification.decidedBy === "price" || classification.decidedBy === "capability")) {
+      const priced = catalogPricing(model.provider as RateCardProvider, model.id, openRouterPrices);
+      if (priced) classification = { ...classification, reasons: [...classification.reasons, `pricing source: ${priced.source}`] };
+    }
+    return { model, classification, override: overrides.get(model.id) ?? null };
+  });
 }
 
-export function modelCatalogService(db: Db) {
+export function modelCatalogService(
+  db: Db,
+  deps: { openRouterPricing: () => Promise<Map<string, OpenRouterPrice>> } = { openRouterPricing: () => listOpenRouterPricing() },
+) {
   async function boardOverrides(companyId: string): Promise<ModelTierOverrides> {
     const rows = await db
       .select({ modelId: modelTierOverrides.modelId, tier: modelTierOverrides.tier })
@@ -90,6 +118,12 @@ export function modelCatalogService(db: Db) {
   return {
     async list(companyId: string): Promise<ModelCatalogEntry[]> {
       const discoveredAt = new Date().toISOString();
+      // The price signal is optional: without OpenRouter the catalog still
+      // classifies by rate cards, overrides, and names.
+      const openRouterPrices = await deps.openRouterPricing().catch((err: unknown) => {
+        logger.warn({ err }, "OpenRouter pricing unavailable; classifying model catalog without it");
+        return new Map<string, OpenRouterPrice>();
+      });
       const models: CatalogModel[] = [];
       const seen = new Set<string>();
       for (const source of CATALOG_SOURCES) {
@@ -97,14 +131,14 @@ export function modelCatalogService(db: Db) {
           const key = `${source.provider}:${model.id}`;
           if (seen.has(key)) continue;
           seen.add(key);
-          models.push(toCatalogModel(source.provider, source.method, model, discoveredAt));
+          models.push(toCatalogModel(source.provider, source.method, model, discoveredAt, openRouterPrices));
         }
       }
       const overrides = mergeTierOverrides(
         parseModelTierOverrides(process.env.PAPERCLIP_MODEL_TIERS),
         await boardOverrides(companyId),
       );
-      return buildModelCatalogEntries(models, overrides);
+      return buildModelCatalogEntries(models, overrides, openRouterPrices);
     },
 
     /** Returns the previous board tier so the caller can audit the change. */
