@@ -132,6 +132,7 @@ import {
 } from "@paperclipai/adapter-openclaw-gateway";
 import { listCodexModels, refreshCodexModels } from "./codex-models.js";
 import { listCursorModels } from "./cursor-models.js";
+import { listGeminiModels, refreshGeminiModels } from "./gemini-models.js";
 import {
   execute as piExecute,
   listPiSkills,
@@ -771,6 +772,8 @@ const geminiLocalAdapter: ServerAdapterModule = {
   sessionManagement: getAdapterSessionManagement("gemini_local") ?? undefined,
   supportsToolRefreshOnResume: true,
   models: geminiModels,
+  listModels: listGeminiModels,
+  refreshModels: refreshGeminiModels,
   supportsLocalAgentJwt: true,
   supportsInstructionsBundle: true,
   instructionsPathKey: "instructionsFilePath",
