@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
+import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import {
   adapterExecutionTargetIsRemote,
   adapterExecutionTargetRemoteCwd,
@@ -47,6 +48,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { DEFAULT_ANTIGRAVITY_LOCAL_MODEL, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import {
+  createAntigravityOutputParser,
   describeAntigravityFailure,
   detectAntigravityAuthRequired,
   detectAntigravityQuotaExhausted,
@@ -500,14 +502,30 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       });
     }
 
+    const consumeAccounting = createAntigravityOutputParser();
+    const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, (stdout) => {
+      const parsed = consumeAccounting(stdout);
+      return {
+        usage: parsed.usageReported ? parsed.usage : undefined,
+        costUsd: parsed.costUsd,
+        usageBasis: "per_run",
+        provider: "google",
+        biller: "google",
+        billingType: "subscription_included",
+        model,
+        complete: parsed.sawResult,
+      };
+    });
+
     const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
       cwd,
       env,
       timeoutSec,
       graceSec,
       onSpawn,
-      onLog,
+      onLog: accountingLog,
     });
+    await accountingLog.flush();
     return {
       proc,
       parsed: parseAntigravityOutput(proc.stdout, proc.stderr),
@@ -538,6 +556,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         exitCode: attempt.proc.exitCode,
         signal: attempt.proc.signal,
         timedOut: true,
+        usageComplete: attempt.parsed.sawResult,
+        usage: attempt.parsed.usageReported ? attempt.parsed.usage : undefined,
+        usageBasis: "per_run",
+        provider: "google",
+        biller: "google",
+        model,
+        billingType: "subscription_included",
+        costUsd: attempt.parsed.costUsd,
         errorMessage: `Timed out after ${timeoutSec}s`,
         errorCode: authMeta.requiresAuth ? "antigravity_auth_required" : null,
         clearSession: clearSessionOnMissingSession,
@@ -593,17 +619,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       exitCode: attempt.proc.exitCode,
       signal: attempt.proc.signal,
       timedOut: false,
+      usageComplete: attempt.parsed.sawResult && !attempt.proc.signal && (attempt.proc.exitCode ?? 0) === 0,
+      usageBasis: "per_run",
       errorMessage: failed ? fallbackErrorMessage : null,
       errorCode,
       errorFamily: quotaMeta.exhausted ? "transient_upstream" : null,
       retryNotBefore: quotaMeta.retryNotBefore ?? null,
-      usage: attempt.parsed.usage,
+      usage: attempt.parsed.usageReported ? attempt.parsed.usage : undefined,
       sessionId: resolvedSessionId,
       sessionParams: resolvedSessionParams,
       sessionDisplayId: resolvedSessionId,
       provider: "google",
       biller: "google",
       model,
+      billingType: "subscription_included",
       costUsd: attempt.parsed.costUsd,
       resultJson: {
         stdout: attempt.proc.stdout,

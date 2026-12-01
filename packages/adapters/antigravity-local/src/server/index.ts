@@ -2,6 +2,7 @@ export { execute } from "./execute.js";
 export { listAntigravitySkills, syncAntigravitySkills } from "./skills.js";
 export { testEnvironment } from "./test.js";
 export {
+  createAntigravityOutputParser,
   parseAntigravityOutput,
   isAntigravityUnknownSessionError,
   describeAntigravityFailure,

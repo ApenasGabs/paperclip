@@ -499,6 +499,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ? null : resolveCacheAdjustedCostUsd(adapterResult);
     const usageJson: Record<string, unknown> = {
       accountingReceiptReady: adapterResult.usageComplete !== false,
+      ...(outcome !== "succeeded" ? { accountingReceiptFinalized: true } : {}),
       costUsdExact: adapterResult.costUsdExact ?? null,
       providerRequestId: adapterResult.providerRequestId ?? null,
       ...(normalizedUsage ?? {}),
@@ -646,6 +647,21 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           .then((rows) => rows[0] ?? null);
       }
       if (!persistedRun) {
+        if (
+          persistedRunWrite.run &&
+          ["failed", "timed_out", "cancelled", "interrupted"].includes(persistedRunWrite.run.status) &&
+          !persistedRunWrite.run.costAccountedAt &&
+          parseObject(persistedRunWrite.run.usageJson).accountingCaptureFailed !== true
+        ) {
+          await db
+            .update(heartbeatRuns)
+            .set({
+              usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || '{"accountingReceiptFinalized":true}'::jsonb`,
+              updatedAt: new Date(),
+            })
+            .where(and(eq(heartbeatRuns.id, run.id), sql`${heartbeatRuns.costAccountedAt} is null`))
+            .catch(() => undefined);
+        }
         await measureRunPhase("completion.cost", () => accountRunCost(db, run.id, budgetHooks)).catch((err) => {
           logger.error({ err, runId: run.id }, "Late run accounting queued for recovery");
         });
@@ -1052,9 +1068,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     )
       ? err
       : null;
+    const preFailureRun = await getRun(run.id).catch(() => null);
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(
-        (await getRun(run.id).catch(() => null))?.errorCode,
+        preFailureRun?.errorCode,
       );
     // The runtime resolution is scoped to the adapter try block. The
     // durable coordinator is also the stronger authority here: legacy
@@ -1113,12 +1130,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     });
 
     const stoppedDuringFailure = signal.aborted;
-    const stopSnapshot = stoppedDuringFailure ? await getRun(run.id) : null;
+    const stopSnapshot = stoppedDuringFailure ? (await getRun(run.id).catch(() => preFailureRun)) : null;
+    const latestPreFailureRun = stopSnapshot ?? preFailureRun;
+    const accountingCaptureFailed =
+      parseObject(latestPreFailureRun?.usageJson).accountingCaptureFailed === true;
     const failureOutcome = stoppedDuringFailure ? "cancelled" : "failed";
     const failedRunWrite = await measureRunPhase("completion.terminal_write", () => setRunStatusIfRunning(run.id, failureOutcome, {
       error: message,
       errorCode: stopSnapshot?.errorCode ?? failureErrorCode,
       finishedAt: new Date(),
+      ...(accountingCaptureFailed ? {} : { usageJson: { accountingReceiptFinalized: true } }),
       resultJson: mergeRunStopMetadataForAgent(agent, failureOutcome, {
         errorCode: failureErrorCode,
         errorMessage: message,
@@ -1151,6 +1172,24 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         nativeTerminalFailureCode && failedRunWrite.run?.status === "failed"
       )
     ) {
+      if (
+        failedRunWrite.run &&
+        ["cancelled", "failed", "timed_out", "interrupted"].includes(failedRunWrite.run.status) &&
+        !failedRunWrite.run.costAccountedAt &&
+        parseObject(failedRunWrite.run.usageJson).accountingCaptureFailed !== true
+      ) {
+        await db
+          .update(heartbeatRuns)
+          .set({
+            usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || '{"accountingReceiptFinalized":true}'::jsonb`,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(heartbeatRuns.id, run.id), sql`${heartbeatRuns.costAccountedAt} is null`))
+          .catch(() => undefined);
+        await measureRunPhase("completion.cost", () => accountRunCost(db, run.id, budgetHooks)).catch((costErr) => {
+          logger.error({ err: costErr, runId: run.id }, "Late failed run accounting queued for recovery");
+        });
+      }
       logger.info(
         {
           runId: run.id,
@@ -1395,6 +1434,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
     const failedRun = await getRun(runId).catch(() => null);
     if (setupFailureWrite.updated && failedRun) {
+      await accountRunCost(db, runId, budgetHooks).catch((costErr) => {
+        logger.error({ err: costErr, runId }, "Setup failure accounting queued for recovery");
+      });
       // Emit a run-log event so the failure is visible in the run timeline,
       // consistent with what the inner catch block does for adapter failures.
       await appendRunEvent(failedRun, {
