@@ -7,6 +7,7 @@ import {
   INBOX_MINE_ISSUE_STATUS_FILTER,
 } from "../constants.js";
 import { agentAdapterTypeSchema } from "../adapter-type.js";
+import { MODEL_TIERS } from "../model-tiers.js";
 import { envConfigSchema } from "./secret.js";
 import { trustAuthorizationPolicySchema, trustPresetSchema } from "./trust-policy.js";
 import { agentDesiredSkillSelectionSchema } from "./adapter-skills.js";
@@ -50,13 +51,19 @@ export type UpsertAgentInstructionsFile = z.infer<typeof upsertAgentInstructions
 
 const adapterConfigSchema = z.record(z.string(), z.unknown()).superRefine((value, ctx) => {
   const envValue = value.env;
-  if (envValue === undefined) return;
-  const parsed = envConfigSchema.safeParse(envValue);
-  if (!parsed.success) {
+  if (envValue !== undefined && !envConfigSchema.safeParse(envValue).success) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       message: "adapterConfig.env must be a map of valid env bindings",
       path: ["env"],
+    });
+  }
+  const modelTier = value.modelTier;
+  if (modelTier !== undefined && modelTier !== null && !(MODEL_TIERS as readonly unknown[]).includes(modelTier)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `adapterConfig.modelTier must be one of ${MODEL_TIERS.join(", ")}`,
+      path: ["modelTier"],
     });
   }
 });
