@@ -188,6 +188,7 @@ function resolveConcreteModel(requestedModel, liveQuota) {
   }
   const chain = [
     { family: 'claudeGpt', model: 'claude-opus-5-5-medium' },
+    { family: 'gemini', model: 'gemini-4-neon-medium' },
     { family: 'argon', model: 'gemini-4-argon-medium' },
     { family: 'gemini', model: 'gemini-3.8-flash-high' }
   ];
@@ -296,7 +297,7 @@ function getAvailableAccounts(state) {
 }
 
 const ROUTING_PROFILES_FILE = process.env.KRAKEN_ROUTING_PROFILES_FILE || '/paperclip/agent-routing-profiles.json';
-const FALLBACK_TIERS = ['argon', 'hydrogen', 'flash', 'opus3p'];
+const FALLBACK_TIERS = ['hydrogen', 'neon', 'argon', 'flash', 'opus3p'];
 
 function readRoutingConfig() {
   try {
@@ -480,9 +481,10 @@ function selectBestAccount(state, resumeConvId, excludeIds = new Set(), requeste
     }
   }
 
-  // 3. FLUXO CANÔNICO DE PRIORIDADE: Argon Low (Prioritário) > Hydrogen > Flash
+  // 3. Catálogo de tiers ordenável por perfil (custo vs. inteligência)
   const tierCatalog = {
-    argon: { family: "argon", model: (requestedModel && requestedModel.includes("argon")) ? requestedModel : "gemini-4-argon-low", label: "Argon Low (Mais Poderoso)" },
+    neon: { family: "gemini", model: (requestedModel && requestedModel.includes("neon")) ? requestedModel : "gemini-4-neon-medium", label: "Neon" },
+    argon: { family: "argon", model: (requestedModel && requestedModel.includes("argon")) ? requestedModel : "gemini-4-argon-low", label: "Argon Low" },
     hydrogen: { family: "gemini", model: (requestedModel && requestedModel.includes("hydrogen")) ? requestedModel : "gemini-4-hydrogen-high", label: "Hydrogen" },
     flash: { family: "gemini", model: "gemini-3.8-flash-high", label: "Flash" },
     opus3p: { family: "claudeGpt", model: "claude-opus-5-5-medium", label: "Opus 3P" }
