@@ -36,7 +36,8 @@ export async function costDataQualityReport(db: Db, companyId: string, canRetry:
             and (r.usage_json->'accountingProviderWorkStarted' = 'false'::jsonb
               or r.result_json->'executionRecovery'->'providerWorkStarted' = 'false'::jsonb) then 'retryable'
           when r.usage_json->'accountingCaptureFailed' = 'true'::jsonb
-            or r.usage_json->'accountingReceiptReady' = 'false'::jsonb
+            or (r.usage_json->'accountingReceiptReady' = 'false'::jsonb
+              and (r.status = 'succeeded' or r.usage_json->'accountingReceiptFinalized' is distinct from 'true'::jsonb))
             or (r.runtime_mode = 'native' and exists (select 1 from native_run_finalizations f
               where f.run_id = r.id and f.company_id = r.company_id and f.result_id is null and f.phase <> 'terminal_failure'))
             then case when coalesce(r.finished_at,r.created_at) <= ${new Date(now.getTime() - RECEIPT_WAIT_MS).toISOString()}::timestamptz

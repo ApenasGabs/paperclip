@@ -1016,6 +1016,7 @@ export function heartbeatService(
     getAgent,
     scheduleInteractionContinuationInfrastructureRetryIfEligible,
     startNextQueuedRunForAgent,
+    budgetHooks,
   });
 
   // Applies the post-commit effects a run-dispatch operation returns, on a
@@ -1383,6 +1384,7 @@ export function heartbeatService(
     timerClaimWasFirstHeartbeat,
     startNextQueuedRunForAgent,
     setRunStatus,
+    budgetHooks,
   });
 
   const {

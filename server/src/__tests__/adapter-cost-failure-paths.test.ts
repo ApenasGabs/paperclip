@@ -327,3 +327,59 @@ describe("process adapter bootstrap accounting proof", () => {
     expect(result.executionRecovery).toBeUndefined();
   });
 });
+
+describe("antigravity_local partial usage on timeout and failure", () => {
+  it.each(["timeout", "failed"] as const)("preserves streamed step_update usage when antigravity_local hits %s", async (mode) => {
+    const dir = await mkdtemp(join(tmpdir(), "paperclip-agy-partial-"));
+    try {
+      const command = join(dir, "agy");
+      await writeFile(command, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const stepLine = JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "f4e091be-181e-47b2-9c40-e87c9db49a67",
+          step_index: 1,
+          state: "DONE",
+          step_type: "agent_response",
+          usage: { input_tokens: 1200, cache_read_tokens: 200, output_tokens: 40, thinking_tokens: 10 },
+        },
+      }) + "\n";
+      processResult.mockImplementationOnce(async (_run, _target, _command, _args, options) => {
+        await options.onLog("stdout", stepLine);
+        return {
+          exitCode: mode === "timeout" ? null : 1,
+          signal: mode === "timeout" ? "SIGTERM" : null,
+          timedOut: mode === "timeout",
+          stdout: stepLine,
+          stderr: mode === "failed" ? "Error: interrupted mid-turn" : "",
+          pid: 123,
+          startedAt: new Date().toISOString(),
+        };
+      });
+      const onUsage = vi.fn();
+      const { execute } = await import("../../../packages/adapters/antigravity-local/src/server/execute.js");
+      const result = await execute({
+        runId: `agy-${mode}-run`,
+        agent: { id: "agent", companyId: "company", name: "Agy", adapterType: "antigravity_local", adapterConfig: {} },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: { command, cwd: dir, model: "gemini-4-hydrogen-high", env: { HOME: dir } },
+        context: {},
+        onLog: async () => {},
+        onUsage,
+      });
+      expect(result.timedOut).toBe(mode === "timeout");
+      expect(result.usageComplete).toBe(false);
+      expect(result.provider).toBe("google");
+      expect(result.billingType).toBe("subscription_included");
+      expect(result.usage).toEqual({ inputTokens: 1000, cachedInputTokens: 200, outputTokens: 50 });
+      expect(onUsage).toHaveBeenCalledWith(expect.objectContaining({
+        complete: false,
+        provider: "google",
+        billingType: "subscription_included",
+        usage: { inputTokens: 1000, cachedInputTokens: 200, outputTokens: 50 },
+      }));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

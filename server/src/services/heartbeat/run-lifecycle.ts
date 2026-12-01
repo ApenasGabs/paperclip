@@ -1246,12 +1246,17 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     // Match both "running" and "queued". A queued run has released its lease but
     // never reached "running", so a running-only update would miss it and leave
     // a phantom live run behind.
+    const accountingCaptureFailed =
+      parseObject(run.usageJson).accountingCaptureFailed === true;
     const write = await setRunStatusFromLive(
       run.id,
       terminalStatus,
       ["running", "queued"],
       {
         finishedAt: run.finishedAt ?? new Date(),
+        ...(terminalStatus !== "succeeded" && !accountingCaptureFailed
+          ? { usageJson: { accountingReceiptFinalized: true } }
+          : {}),
         error: run.error ?? (terminalStatus === "interrupted" ? message : null),
         errorCode:
           run.errorCode ??
@@ -1267,6 +1272,12 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
     const terminalRun = write.run;
     if (terminalRun) {
+      await accountRunCost(db, terminalRun.id, budgetHooks).catch((costErr) => {
+        logger.warn(
+          { err: costErr, runId: terminalRun.id },
+          "lease-release run accounting queued for recovery",
+        );
+      });
       await appendRunEvent(terminalRun, {
         eventType: "lifecycle",
         stream: "system",

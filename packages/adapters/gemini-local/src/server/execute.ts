@@ -829,6 +829,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         signal: attempt.monitor.terminationSignal ?? attempt.proc.signal,
         timedOut: false,
         usageComplete: false,
+        usageBasis: "per_run",
         errorMessage,
         errorCode: "gemini_output_inactivity_monitor",
         errorFamily: null,

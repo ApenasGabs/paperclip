@@ -102,7 +102,9 @@ import { isNativeRunnerOwnershipHeld } from "../native-runtime/native-runner-own
 import {
   withCurrentBudgetEnforcement,
   type BudgetEnforcementScope,
+  type BudgetServiceHooks,
 } from "../budgets.js";
+import { accountRunCost } from "../run-cost-accounting.js";
 import { terminateLocalService } from "../local-service-supervisor.js";
 import { deriveCommentId } from "../../modules/run-dispatch/index.js";
 import { WakeQueueApplicationError } from "../../modules/wake-queue/index.js";
@@ -149,6 +151,7 @@ export interface HeartbeatRunControlDependencies extends Pick<ReturnType<typeof 
   activeRunExecutions: Set<string>;
   processRunCancellationSettlements: Map<string, ProcessRunCancellationSettlement>;
   failedProcessRunCancellations: Map<string, ProcessRunCancellationSettlement>;
+  budgetHooks?: BudgetServiceHooks;
 }
 
 export function leaseReleaseStatusForRunStatus(
@@ -267,6 +270,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     timerClaimWasFirstHeartbeat,
     startNextQueuedRunForAgent,
     setRunStatus,
+    budgetHooks = {},
   } = dependencies;
 
   async function releaseEnvironmentLeasesForRun(input: {
@@ -1185,6 +1189,30 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const cancelled = cancellation.run;
 
       if (cancellation.updated && cancelled) {
+        // Detached cancellations (no in-process executor running completeRun/failRun)
+        // will not produce another receipt, so finalize and settle any partial usage now.
+        if (
+          !control &&
+          !processCancellationSettlement &&
+          !activeRunExecutions.has(run.id) &&
+          !cancelled.costAccountedAt &&
+          parseObject(cancelled.usageJson).accountingCaptureFailed !== true
+        ) {
+          await db
+            .update(heartbeatRuns)
+            .set({
+              usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || '{"accountingReceiptFinalized":true}'::jsonb`,
+              updatedAt: new Date(),
+            })
+            .where(and(eq(heartbeatRuns.id, cancelled.id), isNull(heartbeatRuns.costAccountedAt)))
+            .catch(() => undefined);
+          await accountRunCost(db, cancelled.id, budgetHooks).catch((costErr) => {
+            logger.warn(
+              { err: costErr, runId: cancelled.id },
+              "cancelled run accounting queued for recovery",
+            );
+          });
+        }
         await setWakeupStatus(run.wakeupRequestId, "cancelled", {
           finishedAt: cancelled.finishedAt ?? new Date(),
           error: reason,

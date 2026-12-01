@@ -152,6 +152,7 @@ describe("actionable cost data quality", () => {
   it("offers retry only at the writer's proven receipt boundary", async () => {
     const owner = await company();
     const ready = await run(owner, { usageJson: { accountingReceiptReady: true } });
+    const partialFinalized = await run(owner, { status: "timed_out", usageJson: { accountingReceiptReady: false, accountingReceiptFinalized: true, provider: "google", model: "gemini-2.5-flash", billingType: "subscription_included", inputTokens: 320, outputTokens: 45 } });
     const noWork = await run(owner, { usageJson: { accountingReceiptReady: false, accountingProviderWorkStarted: false } });
     const resultProof = await run(owner, { resultJson: { executionRecovery: { providerWorkStarted: false } } });
     const captureFailed = await run(owner, { usageJson: { accountingReceiptReady: true, accountingCaptureFailed: true, accountingProviderWorkStarted: false } });
@@ -161,14 +162,18 @@ describe("actionable cost data quality", () => {
     await run(owner, { status: "queued" });
     await run(owner, { costAccountingPending: false });
     const report = await costDataQualityReport(db, owner.companyId, true, undefined, now);
-    expect(report.runs).toHaveLength(6);
-    for (const row of [ready, noWork, resultProof, acknowledged]) expect(report.runs.find(item => item.id === row.id)?.reason).toBe("retryable");
+    expect(report.runs).toHaveLength(7);
+    for (const row of [ready, partialFinalized, noWork, resultProof, acknowledged]) expect(report.runs.find(item => item.id === row.id)?.reason).toBe("retryable");
     expect(report.runs.find(item => item.id === captureFailed.id)?.reason).toBe("waiting_for_receipt");
     expect(report.runs.find(item => item.id === invalidProof.id)?.reason).toBe("waiting_for_receipt");
     const integrity = accountingIntegrityService(db);
     expect(await integrity.retry(owner.companyId, captureFailed.id, "board")).toEqual({ accounted: false });
     expect(await integrity.retry(owner.companyId, noWork.id, "board")).toEqual({ accounted: true });
     expect(await db.select().from(costEvents).where(eq(costEvents.companyId, owner.companyId))).toEqual([]);
+    expect(await integrity.retry(owner.companyId, partialFinalized.id, "board")).toEqual({ accounted: true });
+    expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, partialFinalized.id))).toMatchObject([
+      { inputTokens: 320, outputTokens: 45, costCents: 0, billingType: "subscription_included" },
+    ]);
   });
 
   it("does not offer retry while a native coordinator can still resume provider work", async () => {

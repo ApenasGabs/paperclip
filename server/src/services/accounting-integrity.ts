@@ -106,7 +106,9 @@ export function accountingIntegrityService(db: Db, hooks: BudgetServiceHooks = {
         (select count(*)::int from budget_policies where company_id = ${companyId} and enforcement_version > enforcement_delivered_version) as cancellations,
         (select coalesce(sum(amount_cents),0)::text from budget_reservations where company_id = ${companyId} and state = 'held') as reserved`);
       const pending = await tx.execute<{ runId: string; agentId: string; state: "waiting_for_receipt" | "retryable"; lastError: string | null; attempts: number; since: string; lastAttemptAt: string | null }>(sql`
-        select id as "runId", agent_id as "agentId", case when usage_json->>'accountingReceiptReady' = 'false'
+        select id as "runId", agent_id as "agentId", case when (usage_json->>'accountingCaptureFailed' = 'true'
+          or (usage_json->>'accountingReceiptReady' = 'false'
+            and (status = 'succeeded' or usage_json->>'accountingReceiptFinalized' is distinct from 'true')))
           and usage_json->>'accountingProviderWorkStarted' is distinct from 'false'
           and result_json->'executionRecovery'->>'providerWorkStarted' is distinct from 'false' then 'waiting_for_receipt' else 'retryable' end as state,
         accounting_last_error as "lastError", accounting_attempt_count as attempts, coalesce(finished_at,created_at)::text as since, accounting_last_attempt_at::text as "lastAttemptAt"

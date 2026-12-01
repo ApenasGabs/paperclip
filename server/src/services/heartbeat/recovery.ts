@@ -80,6 +80,8 @@ import type { environmentRuntimeService, ProviderResourceDisposition } from "../
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { HeartbeatRetryDependencies, createHeartbeatRetries } from "./retries.js";
+import type { BudgetServiceHooks } from "../budgets.js";
+import { accountRunCost } from "../run-cost-accounting.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRetries = ReturnType<typeof createHeartbeatRetries>;
@@ -144,6 +146,7 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   dispatchPendingNativeStatusWakeups: () => Promise<unknown>;
   cancelRunInternal: (runId: string, reason?: string, options?: { resultJson?: Record<string, unknown> }) => Promise<unknown>;
   startNextQueuedRunForAgent: (agentId: string) => Promise<unknown>;
+  budgetHooks?: BudgetServiceHooks;
 }
 
 export const DETACHED_PROCESS_ERROR_CODE = "process_detached";
@@ -386,6 +389,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     getAgent,
     scheduleInteractionContinuationInfrastructureRetryIfEligible,
     startNextQueuedRunForAgent,
+    budgetHooks = {},
   } = dependencies;
 
   async function enqueueProcessLossRetry(
@@ -2353,6 +2357,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       });
       const conversationContinuationEligible = await runUsedConversationAdapter(db, run);
 
+      const accountingCaptureFailed =
+        parseObject(run.usageJson).accountingCaptureFailed === true;
       const failureWrite = await setRunStatusFromLive(
         run.id,
         "failed",
@@ -2361,6 +2367,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           error: shouldRetry ? `${baseMessage}; retrying once` : baseMessage,
           errorCode: "process_lost",
           finishedAt: now,
+          ...(accountingCaptureFailed ? {} : { usageJson: { accountingReceiptFinalized: true } }),
           resultJson: (() => {
             const result = mergeRunStopMetadataForAgent(
               { adapterType, adapterConfig },
@@ -2387,6 +2394,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       if (!failureWrite.updated || !failureWrite.run) continue;
       let finalizedRun: typeof heartbeatRuns.$inferSelect | null =
         failureWrite.run;
+      await accountRunCost(db, finalizedRun.id, budgetHooks).catch((costErr) => {
+        logger.warn(
+          { err: costErr, runId: finalizedRun!.id },
+          "orphaned run accounting queued for recovery",
+        );
+      });
       await setWakeupStatus(run.wakeupRequestId, "failed", {
         finishedAt: now,
         error: shouldRetry ? `${baseMessage}; retrying once` : baseMessage,
