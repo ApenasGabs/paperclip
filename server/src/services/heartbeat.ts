@@ -14,6 +14,7 @@ import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-wo
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { selectHeartbeatRuntime } from "./heartbeat/runtime-selection.js";
 import { createHeartbeatRunCompletion } from "./heartbeat/run-completion.js";
+import { handleModelTierFailure } from "./heartbeat/model-tier-resolution.js";
 export {
   MAX_TURN_CONTINUATION_WAKE_REASON,
   parseSandboxProviderPluginNotReadyFailureMessage,
@@ -350,7 +351,7 @@ import { getRunLogStore } from "./run-log-store.js";
 import {
   providerTraceStore,
 } from "./provider-trace-store.js";
-import { getServerAdapter, runningProcesses } from "../adapters/index.js";
+import { getServerAdapter, listAdapterModels, runningProcesses } from "../adapters/index.js";
 
 import { createRuntimeToolsToken } from "../runtime-tools-token.js";
 import {
@@ -3508,6 +3509,9 @@ export function heartbeatService(
           run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog,
           adapterResult, runtimeServices,
         });
+        const modelTierWarning = await handleModelTierFailure({ companyId: agent.companyId, adapterType: agent.adapterType,
+          config: runtimeConfig, failure: adapterResult, listModels: listAdapterModels });
+        if (modelTierWarning) await appendRunEvent(run, modelTierWarning);
         await measureRunPhase("completion.run", () => runCompletion.completeRun({
           run, agent, issueId, issueRef, signal: executionControl.controller.signal,
           output: runOutput,

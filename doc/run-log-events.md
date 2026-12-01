@@ -533,6 +533,23 @@ This pre-provider wait records `ai_connection_busy` on the cancelled run and doe
 not consume the provider-failure retry allowance. The event contains no credentials
 and creates no Telemetry or OpenTelemetry export.
 
+## Model tier resolution
+
+When `adapterConfig.modelTier` is `deep`, `standard`, or `fast`, run
+preparation resolves a concrete model from the adapter's model list and writes a
+`lifecycle` event. Its payload holds `modelTier`, `model`, `resolvedTier`,
+`fallback`, `reason`, and `excludedModelIds`. The level is `warn` when the
+model comes from an adjacent tier, or when the catalog is unavailable and the
+configured `model` is kept. Manual overrides come from `PAPERCLIP_MODEL_TIERS`.
+Agents that set only `model` write no event.
+
+When a tiered run fails because its model returned 404, was retired, or ran out
+of quota, a `warn` event records `failedModel`, `failureKind`, `excludedUntil`,
+and the `nextModel` that the next run will use. The model is excluded for that
+company and adapter until the cooldown ends: 6 hours for an unavailable model,
+or until `retryNotBefore` for quota, with a default of 1 hour. Exclusions are
+kept in process memory. These events contain no credentials.
+
 ## Managed Agent File Save Receipts
 
 The server writes `instruction_save` after managed file collection or a warm
