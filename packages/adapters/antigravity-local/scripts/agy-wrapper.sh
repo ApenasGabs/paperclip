@@ -178,7 +178,7 @@ function getModelFamily(modelId) {
   const m = String(modelId).toLowerCase();
   if (m.includes('claude') || m.includes('gpt') || m.includes('3p')) return 'claudeGpt';
   if (m.includes('argon')) return 'argon';
-  if (m.includes('hydrogen')) return 'gemini';
+  if (m.includes('hydrogen') || m.includes('neon')) return 'gemini';
   return 'gemini';
 }
 
@@ -186,11 +186,13 @@ function resolveConcreteModel(requestedModel, liveQuota) {
   if (requestedModel && requestedModel !== 'gemini' && requestedModel !== 'auto') {
     return { model: requestedModel, family: getModelFamily(requestedModel) };
   }
+  // Ordem crescente de custo (tabela 2026-12-01): Hydrogen ($1.50/$7.50) > Neon ($3/$15) > Argon ($4/$20) > Flash > Opus 3P
   const chain = [
-    { family: 'claudeGpt', model: 'claude-opus-5-5-medium' },
+    { family: 'gemini', model: 'gemini-4-hydrogen-high' },
     { family: 'gemini', model: 'gemini-4-neon-medium' },
-    { family: 'argon', model: 'gemini-4-argon-medium' },
-    { family: 'gemini', model: 'gemini-3.8-flash-high' }
+    { family: 'argon', model: 'gemini-4-argon-low' },
+    { family: 'gemini', model: 'gemini-3.8-flash-high' },
+    { family: 'claudeGpt', model: 'claude-opus-5-5-medium' }
   ];
   for (const tier of chain) {
     const q = liveQuota ? (liveQuota[tier.family] ?? 100) : 100;
@@ -493,7 +495,7 @@ function selectBestAccount(state, resumeConvId, excludeIds = new Set(), requeste
   let searchChain = routingProfile.tiers.map(t => tierCatalog[t]).filter(Boolean);
   process.stderr.write(`[agy-pool] Routing profile: ${routingProfile.name} (${routingProfile.tiers.join(' > ')})\n`);
 
-  // 4. Avalia cada tier na ordem Argon Low > Hydrogen > Flash com cota saudável (> 30%)
+  // 4. Avalia cada tier na ordem do perfil ativo com cota saudável (> 30%)
   for (const tier of searchChain) {
     const candidates = eligibleAccounts
       .map(acc => ({
@@ -516,7 +518,7 @@ function selectBestAccount(state, resumeConvId, excludeIds = new Set(), requeste
       winner.effectiveFamily = tier.family;
 
       if (tier.model !== requestedModel) {
-        process.stderr.write(`[agy-pool] Cascade router (Argon Low > Hydrogen > Flash): ${requestedModel} sem cota (>30%), selecionado ${tier.model} (${tier.label}) na conta ${winner.email} com maior cota restante (${winnerItem.quota}%)
+        process.stderr.write(`[agy-pool] Cascade router (${routingProfile.tiers.join(' > ')}): ${requestedModel} sem cota (>30%), selecionado ${tier.model} (${tier.label}) na conta ${winner.email} com maior cota restante (${winnerItem.quota}%)
 `);
       } else {
         process.stderr.write(`[agy-pool] Dynamic router: selecionada conta ${winner.email} para ${tier.model} (${tier.label}) com maior cota restante (${winnerItem.quota}%)
