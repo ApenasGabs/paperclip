@@ -4,6 +4,7 @@ const readline = require('readline');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const https = require('https');
 const dgram = require('dgram');
 
 const BASE_DIR = process.env.KRAKEN_POOL_DIR || '/paperclip/accounts';
@@ -12,6 +13,11 @@ const PROFILES_DIR = path.join(BASE_DIR, 'profiles');
 const STATE_FILE = path.join(BASE_DIR, 'pool-state.json');
 const SHARED_GEMINI = process.env.KRAKEN_SHARED_GEMINI_DIR || '/paperclip/.gemini';
 const AGY_BIN = process.env.KRAKEN_AGY_BIN || '/usr/local/bin/agy';
+const CLAUDE_CREDENTIALS_FILE = process.env.KRAKEN_CLAUDE_CREDENTIALS_FILE || '/paperclip/.claude/.credentials.json';
+const CLAUDE_USAGE_URL = process.env.KRAKEN_CLAUDE_USAGE_URL || 'https://api.anthropic.com/api/oauth/usage';
+const CLAUDE_QUOTA_TTL_MS = 5 * 60 * 1000;
+const parsedThreshold = Number(process.env.KRAKEN_PROACTIVE_HANDOFF_THRESHOLD);
+const PROACTIVE_HANDOFF_THRESHOLD = Number.isFinite(parsedThreshold) && parsedThreshold > 0 && parsedThreshold <= 100 ? parsedThreshold : 30;
 
 // Remote 32GB Windows Compute Node configuration
 const REMOTE_HOST = process.env.KRAKEN_COMPUTE_HOST || '192.168.31.4';
@@ -380,17 +386,130 @@ function nextPoolReleaseIso(state) {
   return times.length ? new Date(Math.min(...times)).toISOString() : null;
 }
 
-function buildHandoffComment({ fromName, fromRole, twinId, twinName, reviewerId, reviewerName, releaseIso }) {
+function parseClaudeUsageResponse(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const values = [];
+  let fiveHour = null;
+  let sevenDay = null;
+  if (usage.five_hour && typeof usage.five_hour.utilization === 'number' && Number.isFinite(usage.five_hour.utilization)) {
+    fiveHour = Math.max(0, Math.min(100, Math.round(100 - usage.five_hour.utilization)));
+    values.push(fiveHour);
+  }
+  if (usage.seven_day && typeof usage.seven_day.utilization === 'number' && Number.isFinite(usage.seven_day.utilization)) {
+    sevenDay = Math.max(0, Math.min(100, Math.round(100 - usage.seven_day.utilization)));
+    values.push(sevenDay);
+  }
+  if (values.length === 0) return null;
+  return {
+    remaining: Math.min(...values),
+    fiveHour,
+    sevenDay
+  };
+}
+
+function readClaudeOAuthToken(credentialsFile = CLAUDE_CREDENTIALS_FILE) {
+  try {
+    if (!fs.existsSync(credentialsFile)) return null;
+    const raw = JSON.parse(fs.readFileSync(credentialsFile, 'utf8'));
+    const oauth = raw && raw.claudeAiOauth;
+    if (!oauth || typeof oauth.accessToken !== 'string' || !oauth.accessToken.trim()) return null;
+    if (typeof oauth.expiresAt === 'number' && oauth.expiresAt > 0 && Date.now() >= oauth.expiresAt) {
+      return null;
+    }
+    return oauth.accessToken.trim();
+  } catch {
+    return null;
+  }
+}
+
+function fetchJsonUrl(urlStr, headers, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const mod = parsed.protocol === 'http:' ? http : https;
+    const req = mod.request({
+      hostname: parsed.hostname,
+      port: parsed.port || (parsed.protocol === 'http:' ? 80 : 443),
+      path: parsed.pathname + parsed.search,
+      method: 'GET',
+      headers,
+      timeout: timeoutMs
+    }, (res) => {
+      let data = '';
+      res.on('data', chunk => { data += chunk; });
+      res.on('end', () => {
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          try {
+            resolve(JSON.parse(data));
+          } catch (e) {
+            reject(e);
+          }
+        } else {
+          reject(new Error('HTTP ' + res.statusCode));
+        }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(new Error('timeout')); });
+    req.end();
+  });
+}
+
+async function fetchLiveClaudeQuota(state, options = {}) {
+  const now = Date.now();
+  const cached = state && state.claudeQuota;
+  if (cached && typeof cached.remaining === 'number' && (now - (cached.fetchedAt || 0)) < CLAUDE_QUOTA_TTL_MS) {
+    return cached;
+  }
+  const token = readClaudeOAuthToken(options.credentialsFile || CLAUDE_CREDENTIALS_FILE);
+  if (!token) {
+    return (cached && typeof cached.remaining === 'number') ? cached : null;
+  }
+  try {
+    const usage = await fetchJsonUrl(options.usageUrl || CLAUDE_USAGE_URL, {
+      Authorization: 'Bearer ' + token,
+      'anthropic-beta': 'oauth-2025-04-20',
+      Accept: 'application/json',
+      'User-Agent': 'Paperclip-AgyWrapper/1.0'
+    }, 8000);
+    const parsed = parseClaudeUsageResponse(usage);
+    if (!parsed) return (cached && typeof cached.remaining === 'number') ? cached : null;
+    const entry = { fetchedAt: now, ...parsed };
+    if (state) state.claudeQuota = entry;
+    return entry;
+  } catch {
+    return (cached && typeof cached.remaining === 'number') ? cached : null;
+  }
+}
+
+// Regra canônica dos 30%:
+// - Google > 30%: mantém no Google
+// - Google <= 30% && Claude >= 30%: handoff proativo para o gêmeo Claude
+// - Google <= 30% && Claude < 30% (ou desconhecido): mantém no Google para preservar cota Claude
+function shouldProactivelyHandoffToClaude({ bestGoogleQuota, claudeRemaining, threshold = PROACTIVE_HANDOFF_THRESHOLD }) {
+  if (typeof bestGoogleQuota !== 'number' || !Number.isFinite(bestGoogleQuota)) return false;
+  if (bestGoogleQuota > threshold) return false;
+  if (typeof claudeRemaining !== 'number' || !Number.isFinite(claudeRemaining)) return false;
+  return claudeRemaining >= threshold;
+}
+
+function buildHandoffComment({ fromName, fromRole, twinId, twinName, reviewerId, reviewerName, releaseIso, reason, googleQuota, claudeQuota }) {
   const release = releaseIso ? `Próxima liberação estimada de cota Google: ${releaseIso}.` : 'Sem previsão de liberação de cota Google.';
   const reviewLine = reviewerId && reviewerId === twinId
     ? '3. **Revisão/QA:** você é o revisor desta etapa. Conclua a revisão e registre o veredito aqui, sem redirecionar.'
     : reviewerId
-      ? `3. **Revisão/QA:** quando houver PR ou entrega para revisar, atribua a revisão a **${reviewerName || reviewerId}** (\`${reviewerId}\`). Enquanto o pool Google estiver esgotado, revisões vão para o gêmeo Claude de QA; não pergunte quem revisa.`
+      ? `3. **Revisão/QA:** quando houver PR ou entrega para revisar, atribua a revisão a **${reviewerName || reviewerId}** (\`${reviewerId}\`). Enquanto o pool Google estiver abaixo do limite, revisões vão para o gêmeo Claude de QA; não pergunte quem revisa.`
       : '3. **Revisão/QA:** siga o fluxo de revisão descrito na issue ou no seu AGENTS.md; não pergunte quem revisa.';
+  const isProactive = reason === 'proactive_30pct';
+  const heading = isProactive
+    ? '## 🔁 Handoff automático (Regra 30%): Google <= 30% e Claude >= 30%'
+    : '## 🔁 Handoff automático: pool Google esgotado';
+  const summaryLine = isProactive
+    ? `**${fromName || 'O agente anterior'}**${fromRole ? ` (${fromRole})` : ''} redirecionou esta issue proativamente pela regra dos 30%: melhor conta Google em **${googleQuota}%** (<= ${PROACTIVE_HANDOFF_THRESHOLD}%) e cota Claude em **${claudeQuota}%** (>= ${PROACTIVE_HANDOFF_THRESHOLD}%).`
+    : `**${fromName || 'O agente anterior'}**${fromRole ? ` (${fromRole})` : ''} não conseguiu executar esta issue: todas as contas do pool Antigravity/Google estão sem cota ou em cooldown. ${release}`;
   return [
-    '## 🔁 Handoff automático: pool Google esgotado',
+    heading,
     '',
-    `**${fromName || 'O agente anterior'}**${fromRole ? ` (${fromRole})` : ''} não conseguiu executar esta issue: todas as contas do pool Antigravity/Google estão sem cota ou em cooldown. ${release}`,
+    summaryLine,
     `A issue foi reatribuída a você (**${twinName || twinId}**, gêmeo Claude) para que o trabalho não pare.`,
     '',
     '**Instruções (não peça confirmação ao board para nada abaixo):**',
@@ -411,7 +530,7 @@ async function fetchAgentName(id) {
   }
 }
 
-async function handoffToClaudeTwin(state) {
+async function handoffToClaudeTwin(state, meta = {}) {
   const taskId = process.env.PAPERCLIP_TASK_ID;
   if (!taskId) {
     process.stderr.write('[agy-pool] Handoff ignorado: run sem PAPERCLIP_TASK_ID (sem issue para reatribuir).\n');
@@ -441,14 +560,20 @@ async function handoffToClaudeTwin(state) {
       twinName,
       reviewerId,
       reviewerName,
-      releaseIso: nextPoolReleaseIso(state)
+      releaseIso: nextPoolReleaseIso(state),
+      reason: meta.reason,
+      googleQuota: meta.googleQuota,
+      claudeQuota: meta.claudeQuota
     });
     await paperclipApi('PATCH', '/issues/' + encodeURIComponent(taskId), {
       assigneeAgentId: twinId,
       status: 'todo',
       comment
     });
-    process.stderr.write(`[agy-pool] Pool Google esgotado: issue ${taskId} reatribuída via API ao gêmeo Claude ${twinName || twinId}.\n`);
+    const label = meta.reason === 'proactive_30pct'
+      ? `Regra 30% (Google ${meta.googleQuota}% <= ${PROACTIVE_HANDOFF_THRESHOLD}%, Claude ${meta.claudeQuota}% >= ${PROACTIVE_HANDOFF_THRESHOLD}%)`
+      : 'Pool Google esgotado';
+    process.stderr.write(`[agy-pool] ${label}: issue ${taskId} reatribuída via API ao gêmeo Claude ${twinName || twinId}.\n`);
     return true;
   } catch (e) {
     process.stderr.write('[agy-pool] Handoff para gêmeo Claude falhou: ' + e.message + '\n');
@@ -515,7 +640,7 @@ function selectBestAccount(state, resumeConvId, excludeIds = new Set(), requeste
         acc,
         quota: acc.liveQuota ? (acc.liveQuota[tier.family] ?? 100) : 100
       }))
-      .filter(item => item.quota > 30);
+      .filter(item => item.quota > PROACTIVE_HANDOFF_THRESHOLD);
 
     if (candidates.length > 0) {
       candidates.sort((a, b) => {
@@ -556,8 +681,9 @@ function selectBestAccount(state, resumeConvId, excludeIds = new Set(), requeste
       const winner = winnerItem.acc;
       winner.effectiveModel = tier.model;
       winner.effectiveFamily = tier.family;
-      process.stderr.write(`[agy-pool] Warning: Nenhuma conta Google com > 30%. Utilizando residual emergencial (${tier.model} na conta ${winner.email} com ${winnerItem.quota}%).
-`);
+      winner.belowHealthyThreshold = true;
+      winner.bestGoogleQuota = winnerItem.quota;
+      process.stderr.write(`[agy-pool] Warning: Nenhuma conta Google com > ${PROACTIVE_HANDOFF_THRESHOLD}%. Melhor residual: ${tier.model} na conta ${winner.email} com ${winnerItem.quota}%.\n`);
       return winner;
     }
   }
@@ -646,6 +772,41 @@ async function runWithFailover() {
       saveState(state); // persiste a cota consultada para o próximo run não repetir /usage
       await finishWithHandoff(state);
     }
+
+    // Regra dos 30%: se nenhuma conta Google passou da faixa saudável (> 30%),
+    // consulta a cota real do Claude e faz handoff proativo apenas se Claude >= 30%.
+    if (chosen.belowHealthyThreshold && triedAccounts.size === 0) {
+      const claudeQuota = await fetchLiveClaudeQuota(state);
+      const claudeRemaining = claudeQuota ? claudeQuota.remaining : null;
+      saveState(state);
+      if (shouldProactivelyHandoffToClaude({
+        bestGoogleQuota: chosen.bestGoogleQuota,
+        claudeRemaining,
+        threshold: PROACTIVE_HANDOFF_THRESHOLD
+      })) {
+        process.stderr.write(`[agy-pool] Regra 30%: Google <= ${PROACTIVE_HANDOFF_THRESHOLD}% (${chosen.bestGoogleQuota}%) e Claude >= ${PROACTIVE_HANDOFF_THRESHOLD}% (${claudeRemaining}%). Acionando handoff proativo ao gêmeo Claude...\n`);
+        const handedOff = await handoffToClaudeTwin(state, {
+          reason: 'proactive_30pct',
+          googleQuota: chosen.bestGoogleQuota,
+          claudeQuota: claudeRemaining
+        });
+        if (handedOff) {
+          process.stdout.write(JSON.stringify({
+            type: 'result',
+            status: 'success',
+            is_error: false,
+            result: `Regra 30%: Google (${chosen.bestGoogleQuota}%) <= ${PROACTIVE_HANDOFF_THRESHOLD}% e Claude (${claudeRemaining}%) >= ${PROACTIVE_HANDOFF_THRESHOLD}%. Issue entregue ao gêmeo Claude.`,
+            response: `Regra 30%: Google (${chosen.bestGoogleQuota}%) <= ${PROACTIVE_HANDOFF_THRESHOLD}% e Claude (${claudeRemaining}%) >= ${PROACTIVE_HANDOFF_THRESHOLD}%. Issue entregue ao gêmeo Claude.`,
+            usage: {}
+          }) + '\n');
+          process.exit(0);
+        }
+        process.stderr.write('[agy-pool] Handoff proativo indisponível (sem gêmeo/task); continuando no residual Google.\n');
+      } else {
+        process.stderr.write(`[agy-pool] Regra 30%: Google <= ${PROACTIVE_HANDOFF_THRESHOLD}% (${chosen.bestGoogleQuota}%), mas Claude < ${PROACTIVE_HANDOFF_THRESHOLD}% (${claudeRemaining ?? 'N/A'}%). Mantendo no Google para preservar cota Claude.\n`);
+      }
+    }
+
     triedAccounts.add(chosen.safeId);
 
     if (state.accounts[chosen.safeId]) {
@@ -845,7 +1006,18 @@ async function finishWithHandoff(state) {
   process.exit(3);
 }
 
-runWithFailover().catch((e) => {
-  process.stderr.write('[agy-pool] Fatal: ' + (e && e.stack ? e.stack : e) + '\n');
-  process.exit(1);
-});
+if (require.main === module) {
+  runWithFailover().catch((e) => {
+    process.stderr.write('[agy-pool] Fatal: ' + (e && e.stack ? e.stack : e) + '\n');
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  parseClaudeUsageResponse,
+  shouldProactivelyHandoffToClaude,
+  normalizeModelId,
+  getModelFamily,
+  resolveConcreteModel,
+  PROACTIVE_HANDOFF_THRESHOLD
+};
