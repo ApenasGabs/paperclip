@@ -171,34 +171,44 @@ function isPidAlive(pid) {
 // Cota ao vivo é persistida em state.accounts[id].liveQuota com TTL, pois cada
 // execução do wrapper é um processo curto (cache só em memória não sobrevive).
 const LIVE_QUOTA_TTL_MS = 5 * 60 * 1000;
-const DEFAULT_LIVE_QUOTA = () => ({ gemini: 100, claudeGpt: 100, argon: 100, resetTimes: {} });
+const DEFAULT_LIVE_QUOTA = () => ({ gemini: 100, claudeGpt: 100, resetTimes: {} });
+
+function normalizeModelId(modelId) {
+  if (!modelId) return modelId;
+  const m = String(modelId).toLowerCase();
+  if (m.startsWith('gemini-4-argon-')) {
+    return m.replace('gemini-4-argon-', 'gemini-4-carbon-');
+  }
+  if (m === 'gemini-4-argon') return 'gemini-4-carbon-low';
+  if (m.includes('flash')) return 'gemini-4-hydrogen-medium';
+  return modelId;
+}
 
 function getModelFamily(modelId) {
   if (!modelId) return 'gemini';
   const m = String(modelId).toLowerCase();
   if (m.includes('claude') || m.includes('gpt') || m.includes('3p')) return 'claudeGpt';
-  if (m.includes('argon')) return 'argon';
-  if (m.includes('hydrogen') || m.includes('neon')) return 'gemini';
   return 'gemini';
 }
 
 function resolveConcreteModel(requestedModel, liveQuota) {
   if (requestedModel && requestedModel !== 'gemini' && requestedModel !== 'auto') {
-    return { model: requestedModel, family: getModelFamily(requestedModel) };
+    const normalized = normalizeModelId(requestedModel);
+    return { model: normalized, family: getModelFamily(normalized) };
   }
-  // Ordem crescente de custo (tabela 2026-12-01): Hydrogen ($1.50/$7.50) > Neon ($3/$15) > Argon ($4/$20) > Flash > Opus 3P
+  // Ordem crescente de custo (tabela 2026-12-01): Hydrogen ($1.50/$7.50) > Neon ($3/$15) > Carbon ($4/$20) > Sonnet 3P > Opus 3P
   const chain = [
     { family: 'gemini', model: 'gemini-4-hydrogen-high' },
     { family: 'gemini', model: 'gemini-4-neon-medium' },
-    { family: 'argon', model: 'gemini-4-argon-low' },
-    { family: 'gemini', model: 'gemini-3.8-flash-high' },
+    { family: 'gemini', model: 'gemini-4-carbon-low' },
+    { family: 'claudeGpt', model: 'claude-sonnet-5-5-medium' },
     { family: 'claudeGpt', model: 'claude-opus-5-5-medium' }
   ];
   for (const tier of chain) {
     const q = liveQuota ? (liveQuota[tier.family] ?? 100) : 100;
     if (q > 5) return tier;
   }
-  return { family: 'gemini', model: 'gemini-3.8-flash-high' };
+  return { family: 'gemini', model: 'gemini-4-hydrogen-medium' };
 }
 
 function parseResetCooldownMs(text) {
@@ -233,7 +243,6 @@ function fetchLiveQuotaForProfile(acc, homeDir) {
       const gName = (g.name || '').toLowerCase();
       let key = 'gemini';
       if (gName.includes('claude') || gName.includes('gpt')) key = 'claudeGpt';
-      else if (gName.includes('argon')) key = 'argon';
 
       for (const b of (g.buckets || [])) {
         const pct = Math.round((typeof b.remaining_fraction === 'number' ? b.remaining_fraction : 1) * 100);
@@ -280,7 +289,7 @@ function getAvailableAccounts(state) {
     const tokens5h = acc.history.reduce((s, h) => s + (h.tokens || 0), 0);
     // Conta em cooldown não consulta /usage (até 10s por conta); fica fora da seleção.
     const liveQuota = (acc.cooldownUntil || 0) > now
-      ? ((acc.liveQuota && acc.liveQuota.data) || { gemini: 0, claudeGpt: 0, argon: 0, resetTimes: {} })
+      ? ((acc.liveQuota && acc.liveQuota.data) || { gemini: 0, claudeGpt: 0, resetTimes: {} })
       : fetchLiveQuotaForProfile(acc, homeDir);
 
     list.push({
@@ -299,7 +308,7 @@ function getAvailableAccounts(state) {
 }
 
 const ROUTING_PROFILES_FILE = process.env.KRAKEN_ROUTING_PROFILES_FILE || '/paperclip/agent-routing-profiles.json';
-const FALLBACK_TIERS = ['hydrogen', 'neon', 'argon', 'flash', 'opus3p'];
+const FALLBACK_TIERS = ['hydrogen', 'neon', 'carbon', 'sonnet3p', 'opus3p'];
 
 function readRoutingConfig() {
   try {
@@ -483,12 +492,16 @@ function selectBestAccount(state, resumeConvId, excludeIds = new Set(), requeste
     }
   }
 
-  // 3. Catálogo de tiers ordenável por perfil (custo vs. inteligência)
+  // 3. Catálogo de tiers ordenável por perfil (custo vs. inteligência, modelos reais do agy CLI)
+  const normalizedRequested = normalizeModelId(requestedModel);
   const tierCatalog = {
-    neon: { family: "gemini", model: (requestedModel && requestedModel.includes("neon")) ? requestedModel : "gemini-4-neon-medium", label: "Neon" },
-    argon: { family: "argon", model: (requestedModel && requestedModel.includes("argon")) ? requestedModel : "gemini-4-argon-low", label: "Argon Low" },
-    hydrogen: { family: "gemini", model: (requestedModel && requestedModel.includes("hydrogen")) ? requestedModel : "gemini-4-hydrogen-high", label: "Hydrogen" },
-    flash: { family: "gemini", model: "gemini-3.8-flash-high", label: "Flash" },
+    hydrogen: { family: "gemini", model: (normalizedRequested && normalizedRequested.includes("hydrogen")) ? normalizedRequested : "gemini-4-hydrogen-high", label: "Hydrogen" },
+    neon: { family: "gemini", model: (normalizedRequested && normalizedRequested.includes("neon")) ? normalizedRequested : "gemini-4-neon-medium", label: "Neon" },
+    carbon: { family: "gemini", model: (normalizedRequested && normalizedRequested.includes("carbon")) ? normalizedRequested : "gemini-4-carbon-low", label: "Carbon Low" },
+    // Aliases retrocompatíveis para perfis legados que ainda listem argon/flash
+    argon: { family: "gemini", model: (normalizedRequested && normalizedRequested.includes("carbon")) ? normalizedRequested : "gemini-4-carbon-low", label: "Carbon Low (alias argon)" },
+    flash: { family: "gemini", model: "gemini-4-hydrogen-medium", label: "Hydrogen Medium (alias flash)" },
+    sonnet3p: { family: "claudeGpt", model: "claude-sonnet-5-5-medium", label: "Sonnet 3P" },
     opus3p: { family: "claudeGpt", model: "claude-opus-5-5-medium", label: "Opus 3P" }
   };
   const routingProfile = loadRoutingProfile();
