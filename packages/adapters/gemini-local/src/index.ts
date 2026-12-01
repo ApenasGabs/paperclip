@@ -71,4 +71,5 @@ Notes:
 - Sessions resume with --resume when stored session cwd matches the current cwd.
 - Paperclip auto-injects local skills into \`~/.gemini/skills/\` via symlinks, so the CLI can discover both credentials and skills in their natural location.
 - Authentication can use GEMINI_API_KEY / GOOGLE_API_KEY or local Gemini CLI login.
+- When the Paperclip server has GEMINI_API_KEY / GOOGLE_API_KEY, the model list is discovered from the Gemini API (agent-capable, non-deprecated models only, cached for 10 minutes). Without a key or when the API is unreachable, the built-in static list is used.
 `;
