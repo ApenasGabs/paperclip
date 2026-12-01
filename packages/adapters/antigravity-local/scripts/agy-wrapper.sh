@@ -6,23 +6,22 @@ const path = require('path');
 const http = require('http');
 const dgram = require('dgram');
 
-const BASE_DIR = '/paperclip/accounts';
+const BASE_DIR = process.env.KRAKEN_POOL_DIR || '/paperclip/accounts';
 const TOKENS_DIR = path.join(BASE_DIR, 'tokens');
 const PROFILES_DIR = path.join(BASE_DIR, 'profiles');
 const STATE_FILE = path.join(BASE_DIR, 'pool-state.json');
-const SHARED_GEMINI = '/paperclip/.gemini';
+const SHARED_GEMINI = process.env.KRAKEN_SHARED_GEMINI_DIR || '/paperclip/.gemini';
+const AGY_BIN = process.env.KRAKEN_AGY_BIN || '/usr/local/bin/agy';
 
 // Remote 32GB Windows Compute Node configuration
 const REMOTE_HOST = process.env.KRAKEN_COMPUTE_HOST || '192.168.31.4';
 const REMOTE_PORT = Number(process.env.KRAKEN_COMPUTE_PORT || 9224);
 const WOL_MAC = '00:E0:22:20:01:F4';
 const WOL_BROADCAST = '192.168.31.255';
-const parsedSlots = Number.parseInt(process.env.KRAKEN_MAX_LOCAL_SLOTS || '', 10);
-const MAX_LOCAL_GABISA = Number.isFinite(parsedSlots) && parsedSlots > 0 ? parsedSlots : 4;
+const MAX_LOCAL_GABISA = Number(process.env.KRAKEN_MAX_LOCAL_SLOTS || 4);
 // Fase 0 (2026-11-11): worker remoto/WOL opt-in; Dell roda 24/7. Espera de slot limitada.
 const REMOTE_ENABLED = process.env.KRAKEN_ENABLE_REMOTE === '1';
-const parsedWaitSec = Number(process.env.KRAKEN_SLOT_WAIT_MAX_SEC);
-const SLOT_WAIT_MAX_MS = (process.env.KRAKEN_SLOT_WAIT_MAX_SEC !== undefined && Number.isFinite(parsedWaitSec) && parsedWaitSec >= 0 ? parsedWaitSec : 600) * 1000;
+const SLOT_WAIT_MAX_MS = Number(process.env.KRAKEN_SLOT_WAIT_MAX_SEC || 600) * 1000;
 
 function sendWakeOnLan(macStr) {
   try {
@@ -177,35 +176,8 @@ function getModelFamily(modelId) {
   const m = String(modelId).toLowerCase();
   if (m.includes('claude') || m.includes('gpt') || m.includes('3p')) return 'claudeGpt';
   if (m.includes('argon')) return 'argon';
+  if (m.includes('hydrogen')) return 'gemini';
   return 'gemini';
-}
-
-function resolveConcreteModel(requestedModel, liveQuota) {
-  if (requestedModel && requestedModel !== 'gemini' && requestedModel !== 'auto') {
-    return { model: requestedModel, family: getModelFamily(requestedModel) };
-  }
-  const chain = [
-    { family: 'claudeGpt', model: 'claude-opus-5-5-medium' },
-    { family: 'argon', model: 'gemini-4-argon-medium' },
-    { family: 'gemini', model: 'gemini-3.8-flash-high' }
-  ];
-  for (const tier of chain) {
-    const q = liveQuota ? (liveQuota[tier.family] ?? 100) : 100;
-    if (q > 5) return tier;
-  }
-  return { family: 'gemini', model: 'gemini-3.8-flash-high' };
-}
-
-function parseResetCooldownMs(text) {
-  const defaultMs = 30 * 60 * 1000;
-  if (!text) return defaultMs;
-  const match = String(text).match(/resets?\s+in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?/i);
-  if (!match || (!match[1] && !match[2] && !match[3])) return defaultMs;
-  const hours = parseInt(match[1] || '0', 10) || 0;
-  const mins = parseInt(match[2] || '0', 10) || 0;
-  const secs = parseInt(match[3] || '0', 10) || 0;
-  const totalSec = hours * 3600 + mins * 60 + secs;
-  return totalSec > 0 ? (totalSec + 120) * 1000 : defaultMs;
 }
 
 function fetchLiveQuotaForProfile(acc, homeDir) {
@@ -215,7 +187,7 @@ function fetchLiveQuotaForProfile(acc, homeDir) {
     return cached.data;
   }
   try {
-    const stdout = execFileSync('/usr/local/bin/agy', ['--print', '/usage', '--output-format', 'json'], {
+    const stdout = execFileSync(AGY_BIN, ['--print', '/usage', '--output-format', 'json'], {
       env: { ...process.env, HOME: homeDir },
       timeout: 10000,
       stdio: ['ignore', 'pipe', 'ignore']
@@ -273,7 +245,10 @@ function getAvailableAccounts(state) {
     acc.activePids = (acc.activePids || []).filter(isPidAlive);
     acc.history = (acc.history || []).filter(h => h.ts > fiveHoursAgo);
     const tokens5h = acc.history.reduce((s, h) => s + (h.tokens || 0), 0);
-    const liveQuota = fetchLiveQuotaForProfile(acc, homeDir);
+    // Conta em cooldown não consulta /usage (até 10s por conta); fica fora da seleção.
+    const liveQuota = (acc.cooldownUntil || 0) > now
+      ? ((acc.liveQuota && acc.liveQuota.data) || { gemini: 0, claudeGpt: 0, argon: 0, resetTimes: {} })
+      : fetchLiveQuotaForProfile(acc, homeDir);
 
     list.push({
       safeId,
@@ -290,21 +265,171 @@ function getAvailableAccounts(state) {
   return list;
 }
 
+const ROUTING_PROFILES_FILE = process.env.KRAKEN_ROUTING_PROFILES_FILE || '/paperclip/agent-routing-profiles.json';
+const FALLBACK_TIERS = ['argon', 'hydrogen', 'flash', 'opus3p'];
+
+function readRoutingConfig() {
+  try {
+    return JSON.parse(fs.readFileSync(ROUTING_PROFILES_FILE, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function currentAgentEntry(cfg) {
+  return (cfg && (cfg.agents || {})[process.env.PAPERCLIP_AGENT_ID || '']) || null;
+}
+
+function loadRoutingProfile() {
+  const cfg = readRoutingConfig();
+  if (!cfg) return { name: 'fallback', tiers: FALLBACK_TIERS };
+  const agent = currentAgentEntry(cfg);
+  const name = (agent && agent.profile) || cfg.default || 'light';
+  const tiers = (cfg.profiles || {})[name];
+  return { name, tiers: Array.isArray(tiers) && tiers.length ? tiers : FALLBACK_TIERS };
+}
+
+// --- Handoff para o gêmeo Claude -------------------------------------------
+// Quando o pool Google esgota, a issue atual vai para um agente Claude (conta
+// Anthropic) pela API do Paperclip: isso gera wakeup do gêmeo, activity log e
+// um comentário com instruções, para que o gêmeo continue sem perguntar ao board.
+
+function paperclipApiBase() {
+  const raw = process.env.PAPERCLIP_API_URL;
+  if (!raw) return null;
+  return raw.replace(/\/+$/, '').replace(/\/api$/, '');
+}
+
+async function paperclipApi(method, apiPath, body) {
+  const base = paperclipApiBase();
+  const key = process.env.PAPERCLIP_API_KEY;
+  if (!base || !key) throw new Error('PAPERCLIP_API_URL/PAPERCLIP_API_KEY ausentes no ambiente do run');
+  const headers = { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' };
+  if (process.env.PAPERCLIP_RUN_ID) headers['X-Paperclip-Run-Id'] = process.env.PAPERCLIP_RUN_ID;
+  const res = await fetch(base + '/api' + apiPath, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(15000)
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(method + ' ' + apiPath + ' -> HTTP ' + res.status + ': ' + text.slice(0, 300));
+  try { return text ? JSON.parse(text) : null; } catch { return null; }
+}
+
+// Gêmeo: claudeTwin explícito do agente > roleTwins[papel] > roleTwins.default.
+function resolveClaudeTwin(cfg, agentEntry, role) {
+  if (agentEntry && agentEntry.claudeTwin) return agentEntry.claudeTwin;
+  const roleTwins = (cfg && cfg.roleTwins) || {};
+  return (role && roleTwins[role]) || roleTwins.default || null;
+}
+
+// Revisor enquanto o pool Google está fora: reviewerTwin > roleTwins.qa.
+function resolveReviewerTwin(cfg) {
+  if (!cfg) return null;
+  return cfg.reviewerTwin || ((cfg.roleTwins || {}).qa) || null;
+}
+
+function nextPoolReleaseIso(state) {
+  const now = Date.now();
+  const times = Object.values((state && state.accounts) || {})
+    .map(a => a.cooldownUntil || 0)
+    .filter(t => t > now);
+  return times.length ? new Date(Math.min(...times)).toISOString() : null;
+}
+
+function buildHandoffComment({ fromName, fromRole, twinId, twinName, reviewerId, reviewerName, releaseIso }) {
+  const release = releaseIso ? `Próxima liberação estimada de cota Google: ${releaseIso}.` : 'Sem previsão de liberação de cota Google.';
+  const reviewLine = reviewerId && reviewerId === twinId
+    ? '3. **Revisão/QA:** você é o revisor desta etapa. Conclua a revisão e registre o veredito aqui, sem redirecionar.'
+    : reviewerId
+      ? `3. **Revisão/QA:** quando houver PR ou entrega para revisar, atribua a revisão a **${reviewerName || reviewerId}** (\`${reviewerId}\`). Enquanto o pool Google estiver esgotado, revisões vão para o gêmeo Claude de QA; não pergunte quem revisa.`
+      : '3. **Revisão/QA:** siga o fluxo de revisão descrito na issue ou no seu AGENTS.md; não pergunte quem revisa.';
+  return [
+    '## 🔁 Handoff automático: pool Google esgotado',
+    '',
+    `**${fromName || 'O agente anterior'}**${fromRole ? ` (${fromRole})` : ''} não conseguiu executar esta issue: todas as contas do pool Antigravity/Google estão sem cota ou em cooldown. ${release}`,
+    `A issue foi reatribuída a você (**${twinName || twinId}**, gêmeo Claude) para que o trabalho não pare.`,
+    '',
+    '**Instruções (não peça confirmação ao board para nada abaixo):**',
+    '1. **Assuma e continue de onde parou.** A descrição, os documentos e os comentários desta issue são a especificação. Não refaça trabalho já entregue.',
+    '2. **Esta reatribuição já é a autorização para executar.** Não pergunte "devo começar?" nem "posso seguir?". Só escale para humano se a issue exigir aprovação explícita (approval gate) ou se houver ambiguidade real de requisito que a issue não resolve; nesse caso, explique a dúvida concreta.',
+    reviewLine,
+    '4. **Conclua normalmente:** siga a Definition of Done (status, comentário final, PR). Não devolva a issue ao agente Google quando a cota voltar.',
+    '5. **Economize cota Anthropic:** se não houver trabalho acionável, encerre o run em vez de repetir perguntas.'
+  ].join('\n');
+}
+
+async function fetchAgentName(id) {
+  try {
+    const a = await paperclipApi('GET', '/agents/' + encodeURIComponent(id));
+    return (a && a.name) || null;
+  } catch {
+    return null;
+  }
+}
+
+async function handoffToClaudeTwin(state) {
+  const taskId = process.env.PAPERCLIP_TASK_ID;
+  if (!taskId) {
+    process.stderr.write('[agy-pool] Handoff ignorado: run sem PAPERCLIP_TASK_ID (sem issue para reatribuir).\n');
+    return false;
+  }
+  const cfg = readRoutingConfig();
+  const agentEntry = currentAgentEntry(cfg);
+  try {
+    let me = null;
+    try { me = await paperclipApi('GET', '/agents/me'); } catch {}
+    const role = (me && me.role) || (agentEntry && agentEntry.role) || null;
+    const twinId = resolveClaudeTwin(cfg, agentEntry, role);
+    if (!twinId) {
+      process.stderr.write('[agy-pool] Handoff ignorado: nenhum gêmeo Claude configurado para este agente (claudeTwin/roleTwins em ' + ROUTING_PROFILES_FILE + ').\n');
+      return false;
+    }
+    if (twinId === process.env.PAPERCLIP_AGENT_ID) return false;
+    const reviewerId = resolveReviewerTwin(cfg);
+    const [twinName, reviewerName] = await Promise.all([
+      fetchAgentName(twinId),
+      reviewerId ? fetchAgentName(reviewerId) : Promise.resolve(null)
+    ]);
+    const comment = buildHandoffComment({
+      fromName: (me && me.name) || (agentEntry && agentEntry.name),
+      fromRole: role,
+      twinId,
+      twinName,
+      reviewerId,
+      reviewerName,
+      releaseIso: nextPoolReleaseIso(state)
+    });
+    await paperclipApi('PATCH', '/issues/' + encodeURIComponent(taskId), {
+      assigneeAgentId: twinId,
+      status: 'todo',
+      comment
+    });
+    process.stderr.write(`[agy-pool] Pool Google esgotado: issue ${taskId} reatribuída via API ao gêmeo Claude ${twinName || twinId}.\n`);
+    return true;
+  } catch (e) {
+    process.stderr.write('[agy-pool] Handoff para gêmeo Claude falhou: ' + e.message + '\n');
+    return false;
+  }
+}
+
 function selectBestAccount(state, resumeConvId, excludeIds = new Set(), requestedModel = 'gemini') {
   const all = getAvailableAccounts(state).filter(a => !excludeIds.has(a.safeId));
   if (all.length === 0) return null;
 
+  // Conta em cooldown (429/ResourceExhausted recente) nunca é reescolhida: se todas
+  // estiverem em cooldown, o pool está esgotado e o chamador faz handoff ao gêmeo.
   const now = Date.now();
-  const nonCooling = all.filter(a => (a.cooldownUntil || 0) <= now);
-  const eligibleAccounts = nonCooling.length > 0 ? nonCooling : all;
+  const eligibleAccounts = all.filter(a => (a.cooldownUntil || 0) <= now);
+  if (eligibleAccounts.length === 0) return null;
 
   // 1. Conta forçada explicitamente via variável de ambiente AGY_ACCOUNT
   if (process.env.AGY_ACCOUNT) {
     const forced = eligibleAccounts.find(a => a.email.includes(process.env.AGY_ACCOUNT) || a.safeId.includes(process.env.AGY_ACCOUNT));
     if (forced) {
-      const resolved = resolveConcreteModel(requestedModel, forced.liveQuota);
-      forced.effectiveModel = resolved.model;
-      forced.effectiveFamily = resolved.family;
+      forced.effectiveModel = requestedModel;
+      forced.effectiveFamily = getModelFamily(requestedModel);
       return forced;
     }
   }
@@ -315,43 +440,61 @@ function selectBestAccount(state, resumeConvId, excludeIds = new Set(), requeste
     const ownerId = state.conversations[resumeConvId];
     const owner = eligibleAccounts.find(a => a.safeId === ownerId);
     if (owner && owner.activeCount === 0) {
-      const resolved = resolveConcreteModel(requestedModel, owner.liveQuota);
-      const q = owner.liveQuota ? (owner.liveQuota[resolved.family] ?? 100) : 100;
+      const q = owner.liveQuota ? (owner.liveQuota[requestedFamily] ?? 100) : 100;
       if (q > 5) {
-        owner.effectiveModel = resolved.model;
-        owner.effectiveFamily = resolved.family;
+        owner.effectiveModel = requestedModel;
+        owner.effectiveFamily = requestedFamily;
         return owner;
       }
     }
   }
 
-  // 3. FLUXO CANÔNICO DE PRIORIDADE: Opus > Argon > Flash
-  // Constrói a cadeia de busca conforme o modelo solicitado ou a hierarquia ideal
-  let searchChain = [];
-  if (requestedFamily === 'claudeGpt' || requestedModel === 'auto' || requestedModel === 'gemini') {
-    searchChain = [
-      { family: 'claudeGpt', model: (requestedModel && requestedModel.includes('opus')) ? requestedModel : 'claude-opus-5-5-medium', label: 'Opus' },
-      { family: 'argon', model: 'gemini-4-argon-medium', label: 'Argon' },
-      { family: 'gemini', model: 'gemini-3.8-flash-high', label: 'Flash' }
-    ];
-  } else if (requestedFamily === 'argon') {
-    searchChain = [
-      { family: 'argon', model: requestedModel || 'gemini-4-argon-medium', label: 'Argon' },
-      { family: 'claudeGpt', model: 'claude-opus-5-5-medium', label: 'Opus' },
-      { family: 'gemini', model: 'gemini-3.8-flash-high', label: 'Flash' }
-    ];
-  } else {
-    searchChain = [
-      { family: 'gemini', model: requestedModel || 'gemini-3.8-flash-high', label: 'Flash' },
-      { family: 'claudeGpt', model: 'claude-opus-5-5-medium', label: 'Opus' },
-      { family: 'argon', model: 'gemini-4-argon-medium', label: 'Argon' }
-    ];
+  // 3. FLUXO CANÔNICO DE PRIORIDADE: Argon Low (Prioritário) > Hydrogen > Flash
+  const tierCatalog = {
+    argon: { family: "argon", model: (requestedModel && requestedModel.includes("argon")) ? requestedModel : "gemini-4-argon-low", label: "Argon Low (Mais Poderoso)" },
+    hydrogen: { family: "gemini", model: (requestedModel && requestedModel.includes("hydrogen")) ? requestedModel : "gemini-4-hydrogen-high", label: "Hydrogen" },
+    flash: { family: "gemini", model: "gemini-3.8-flash-high", label: "Flash" },
+    opus3p: { family: "claudeGpt", model: "claude-opus-5-5-medium", label: "Opus 3P" }
+  };
+  const routingProfile = loadRoutingProfile();
+  let searchChain = routingProfile.tiers.map(t => tierCatalog[t]).filter(Boolean);
+  process.stderr.write(`[agy-pool] Routing profile: ${routingProfile.name} (${routingProfile.tiers.join(' > ')})\n`);
+
+  // 4. Avalia cada tier na ordem Argon Low > Hydrogen > Flash com cota saudável (> 30%)
+  for (const tier of searchChain) {
+    const candidates = eligibleAccounts
+      .map(acc => ({
+        acc,
+        quota: acc.liveQuota ? (acc.liveQuota[tier.family] ?? 100) : 100
+      }))
+      .filter(item => item.quota > 30);
+
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => {
+        if (b.quota !== a.quota) return b.quota - a.quota;
+        if (a.acc.activeCount !== b.acc.activeCount) return a.acc.activeCount - b.acc.activeCount;
+        if (Math.abs(a.acc.tokens5h - b.acc.tokens5h) > 50000) return a.acc.tokens5h - b.acc.tokens5h;
+        return a.acc.totalRuns - b.acc.totalRuns;
+      });
+
+      const winnerItem = candidates[0];
+      const winner = winnerItem.acc;
+      winner.effectiveModel = tier.model;
+      winner.effectiveFamily = tier.family;
+
+      if (tier.model !== requestedModel) {
+        process.stderr.write(`[agy-pool] Cascade router (Argon Low > Hydrogen > Flash): ${requestedModel} sem cota (>30%), selecionado ${tier.model} (${tier.label}) na conta ${winner.email} com maior cota restante (${winnerItem.quota}%)
+`);
+      } else {
+        process.stderr.write(`[agy-pool] Dynamic router: selecionada conta ${winner.email} para ${tier.model} (${tier.label}) com maior cota restante (${winnerItem.quota}%)
+`);
+      }
+      return winner;
+    }
   }
 
-  // 4. Avalia cada tier na ordem Opus > Argon > Flash
-  // Em cada tier, inspeciona TODAS as contas e escolhe rigorosamente a conta com MAIS cota disponível (> 5%)
-  for (let tierIdx = 0; tierIdx < searchChain.length; tierIdx++) {
-    const tier = searchChain[tierIdx];
+  // 4.1 Segunda passagem com tolerância emergencial (> 5%) se nenhuma conta Google estiver > 30%
+  for (const tier of searchChain) {
     const candidates = eligibleAccounts
       .map(acc => ({
         acc,
@@ -360,42 +503,21 @@ function selectBestAccount(state, resumeConvId, excludeIds = new Set(), requeste
       .filter(item => item.quota > 5);
 
     if (candidates.length > 0) {
-      // Ordenação rigorosa: conta com MAIOR cota restante primeiro!
-      candidates.sort((a, b) => {
-        if (b.quota !== a.quota) return b.quota - a.quota; // Prioriza quem tem mais cota real
-        if (a.acc.activeCount !== b.acc.activeCount) return a.acc.activeCount - b.acc.activeCount; // Menos processos ativos
-        if (Math.abs(a.acc.tokens5h - b.acc.tokens5h) > 50000) return a.acc.tokens5h - b.acc.tokens5h; // Menor consumo nas últimas 5h
-        return a.acc.totalRuns - b.acc.totalRuns; // Distribuição justa
-      });
-
+      candidates.sort((a, b) => b.quota - a.quota);
       const winnerItem = candidates[0];
       const winner = winnerItem.acc;
       winner.effectiveModel = tier.model;
       winner.effectiveFamily = tier.family;
-
-      if (tierIdx > 0) {
-        const skipped = searchChain.slice(0, tierIdx).map(t => t.label).join(', ');
-        process.stderr.write(`[agy-pool] Cascade router (Opus > Argon > Flash): ${skipped} sem cota suficiente (>5%), selecionado ${tier.model} (${tier.label}) na conta ${winner.email} com maior cota restante (${winnerItem.quota}%)\n`);
-      } else {
-        process.stderr.write(`[agy-pool] Dynamic router: selecionada conta ${winner.email} para ${tier.model} (${tier.label}) com maior cota restante (${winnerItem.quota}%)\n`);
-      }
+      process.stderr.write(`[agy-pool] Warning: Nenhuma conta Google com > 30%. Utilizando residual emergencial (${tier.model} na conta ${winner.email} com ${winnerItem.quota}%).
+`);
       return winner;
     }
   }
 
-  // 5. Fallback de emergência caso todas as contas estejam com <= 5% em todos os modelos:
-  // Seleciona a conta que possuir a maior cota absoluta residual em qualquer família
-  const sortedOverall = [...eligibleAccounts].sort((a, b) => {
-    const maxA = Math.max(a.liveQuota?.gemini ?? 0, a.liveQuota?.claudeGpt ?? 0, a.liveQuota?.argon ?? 0);
-    const maxB = Math.max(b.liveQuota?.gemini ?? 0, b.liveQuota?.claudeGpt ?? 0, b.liveQuota?.argon ?? 0);
-    return maxB - maxA;
-  });
-
-  const fallbackAcc = sortedOverall[0];
-  fallbackAcc.effectiveModel = 'gemini-3.8-flash-high';
-  fallbackAcc.effectiveFamily = 'gemini';
-  process.stderr.write(`[agy-pool] Warning: Todas as contas estão com cota crítica (<=5%). Fallback resiliente para ${fallbackAcc.email} com gemini-3.8-flash-high.\n`);
-  return fallbackAcc;
+  // 5. Nenhuma conta Google com cota utilizável (> 5%) em nenhum tier do perfil:
+  // não força conta Google esgotada; o chamador faz handoff ao gêmeo Claude.
+  process.stderr.write('[agy-pool] Nenhuma conta Google com cota utilizável (> 5%) nos tiers ' + routingProfile.tiers.join(' > ') + '.\n');
+  return null;
 }
 
 async function waitForLocalSlotIfNeeded() {
@@ -452,10 +574,8 @@ for (let i = 0; i < rawArgs.length; i++) {
     if (m && m !== 'auto') {
       requestedModel = m;
     }
-  } else if (a === '--resume' || a === '-r' || a === '--conversation') {
+  } else if (a === '--resume' || a === '-r') {
     resumeSid = rawArgs[++i];
-  } else if (a.startsWith('--conversation=')) {
-    resumeSid = a.slice('--conversation='.length);
   } else if (a === '--prompt' || a === '-p') {
     promptVal = rawArgs[++i] || '';
   } else if (a.startsWith('--prompt=')) {
@@ -472,8 +592,9 @@ async function runWithFailover() {
     const state = loadState();
     const chosen = selectBestAccount(state, resumeSid, triedAccounts, requestedModel);
     if (!chosen) {
-      process.stderr.write('[agy-pool] All accounts in pool are currently exhausted! Pausing execution.\n');
-      process.exit(3);
+      process.stderr.write('[agy-pool] All accounts in pool are currently exhausted!\n');
+      saveState(state); // persiste a cota consultada para o próximo run não repetir /usage
+      await finishWithHandoff(state);
     }
     triedAccounts.add(chosen.safeId);
 
@@ -500,14 +621,13 @@ async function runWithFailover() {
       await waitForLocalSlotIfNeeded();
     }
 
-    const family = chosen.effectiveFamily || getModelFamily(chosen.effectiveModel || requestedModel);
+    const family = chosen.effectiveFamily || getModelFamily(requestedModel);
     const livePct = chosen.liveQuota ? (chosen.liveQuota[family] ?? 'N/A') : 'N/A';
     process.stderr.write('[agy-pool] Dynamic router selected account: ' + chosen.email + ' (Live ' + family + ' Quota: ' + livePct + '%, 5h tokens: ' + (chosen.tokens5h || 0) + ', active: ' + (chosen.activeCount || 0) + ', node: ' + (isRemoteUp ? 'PC-32GB' : 'gabisa') + ')\n');
 
     const outcome = await new Promise((resolve) => {
       let quotaErrorDetected = false;
       let rawStderr = '';
-      let quotaErrorText = '';
       let totalTokensUsed = 0;
       let detectedConvId = null;
 
@@ -566,7 +686,6 @@ async function runWithFailover() {
             const errText = JSON.stringify(r);
             if (r.status !== 'SUCCESS' && /quota|429|ResourceExhausted|rate.?limit|exhausted/i.test(errText)) {
               quotaErrorDetected = true;
-              quotaErrorText += ' ' + errText;
             }
             if (!quotaErrorDetected) {
               const isErr = r.status && r.status !== 'SUCCESS';
@@ -588,7 +707,7 @@ async function runWithFailover() {
         }
       };
 
-      const child = spawn('/usr/local/bin/agy', runArgs, {
+      const child = spawn(AGY_BIN, runArgs, {
         env: {
           ...process.env,
           HOME: chosen.homeDir,
@@ -614,7 +733,7 @@ async function runWithFailover() {
       rl.on('line', handleLine);
 
       child.on('exit', (code, signal) => {
-        resolve({ code, signal, quotaErrorDetected, rawStderr, quotaErrorText, totalTokensUsed, detectedConvId });
+        resolve({ code, signal, quotaErrorDetected, rawStderr, totalTokensUsed, detectedConvId });
       });
     });
 
@@ -628,19 +747,32 @@ async function runWithFailover() {
         acc.history.push({ ts: Date.now(), tokens: outcome.totalTokensUsed });
       }
       if (outcome.quotaErrorDetected) {
-        const cooldownMs = parseResetCooldownMs((outcome.rawStderr || '') + '\n' + (outcome.quotaErrorText || ''));
+        let cooldownMs = 30 * 60 * 1000;
+        const match = outcome.rawStderr && outcome.rawStderr.match(/Resets in (\d+)h(?:(\d+)m)?/i);
+        if (match) {
+          const hours = parseInt(match[1], 10) || 0;
+          const mins = parseInt(match[2] || '0', 10) || 0;
+          cooldownMs = (hours * 3600 + mins * 60 + 120) * 1000;
+        }
         acc.cooldownUntil = Date.now() + cooldownMs;
+        acc.liveQuota = null; // força nova leitura de /usage quando o cooldown acabar
         process.stderr.write('[agy-pool] Account ' + chosen.email + ' hit quota limit! Placing in ' + Math.round(cooldownMs / 60000) + 'm cooldown and failing over...\n');
       }
     }
     if (outcome.detectedConvId && !outcome.quotaErrorDetected) {
       postState.conversations[outcome.detectedConvId] = chosen.safeId;
     }
+    const nowTs = Date.now();
+    const remainingAccounts = outcome.quotaErrorDetected
+      ? getAvailableAccounts(postState).filter(a => !triedAccounts.has(a.safeId) && (a.cooldownUntil || 0) <= nowTs)
+      : [];
     saveState(postState);
 
-    const remainingAccounts = getAvailableAccounts(postState).filter(a => !triedAccounts.has(a.safeId));
     if (outcome.quotaErrorDetected && remainingAccounts.length > 0) {
       continue;
+    }
+    if (outcome.quotaErrorDetected) {
+      await finishWithHandoff(postState);
     }
 
     if (outcome.signal) process.kill(process.pid, outcome.signal);
@@ -648,4 +780,26 @@ async function runWithFailover() {
   }
 }
 
-runWithFailover();
+// Pool esgotado: entrega a issue ao gêmeo Claude. Com handoff feito, o run do
+// agente Google termina limpo (a issue já é do gêmeo); sem gêmeo, sai com 3.
+async function finishWithHandoff(state) {
+  const handedOff = await handoffToClaudeTwin(state);
+  if (handedOff) {
+    process.stdout.write(JSON.stringify({
+      type: 'result',
+      status: 'success',
+      is_error: false,
+      result: 'Pool Google esgotado: issue entregue ao gêmeo Claude via API do Paperclip.',
+      response: 'Pool Google esgotado: issue entregue ao gêmeo Claude via API do Paperclip.',
+      usage: {}
+    }) + '\n');
+    process.exit(0);
+  }
+  process.stderr.write('[agy-pool] Pool Google esgotado e sem handoff possível. Pausing execution.\n');
+  process.exit(3);
+}
+
+runWithFailover().catch((e) => {
+  process.stderr.write('[agy-pool] Fatal: ' + (e && e.stack ? e.stack : e) + '\n');
+  process.exit(1);
+});

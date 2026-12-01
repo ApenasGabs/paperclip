@@ -22,8 +22,8 @@ Para ambientes homelab com múltiplas contas do Google Antigravity compartilhada
 1. **Roteador em Cascata por Cota Real (`selectBestAccount`)**:
    - Consulta `agy /usage` de cada conta e persiste o resultado em `pool-state.json` (`accounts[id].liveQuota`) com TTL de 5 minutos, evitando uma chamada síncrona por conta a cada execução.
    - Respeita `AGY_ACCOUNT` (conta forçada) e a continuidade de conversa (`--resume`) quando o dono da conversa está livre e tem cota > 5% na família pedida.
-   - Percorre a cadeia **Opus > Argon > Flash** (a família pedida via `--model` vai para o topo); em cada tier escolhe a conta com **maior cota restante** (> 5%), desempatando por menor concorrência, menor consumo em 5h e menos execuções.
-   - Se todas as contas estiverem com cota crítica em todas as famílias, usa a conta com maior cota residual em `gemini-3.8-flash-high`.
+   - Percorre os tiers do **perfil de roteamento do agente** (ver item 4); em cada tier escolhe a conta com **maior cota restante** (> 30%, depois > 5% numa segunda passagem), desempatando por menor concorrência, menor consumo em 5h e menos execuções.
+   - Contas em cooldown nunca são reescolhidas nem consultadas em `/usage`. Se nenhuma conta tiver cota utilizável, o wrapper **não força uma conta Google esgotada**: faz handoff para o gêmeo Claude (item 4).
 
 2. **Slots Locais e Worker Remoto**:
    - `KRAKEN_MAX_LOCAL_SLOTS` (padrão `4`): execuções simultâneas no host local.
@@ -33,6 +33,30 @@ Para ambientes homelab com múltiplas contas do Google Antigravity compartilhada
 3. **Ciclo de Failover em Falha de Cota**:
    - Quando uma conta atinge limite individual de tokens ou rate limit (`Resets in Xh Ym`), o wrapper registra o cooldown transitório (30 minutos por padrão ou tempo exato indicado pelo serviço).
    - O wrapper avança para a próxima conta do pool sem encerrar o processo com falha (`runWithFailover`), garantindo que o agente do Paperclip complete seu turno com sucesso.
+   - O cooldown é gravado em `pool-state.json` e a cota cacheada da conta é invalidada, então a conta esgotada não volta a ser escolhida nos próximos runs.
+
+4. **Perfis de Roteamento e Handoff Autônomo para o Gêmeo Claude**:
+   - Arquivo `/paperclip/agent-routing-profiles.json` (ou `KRAKEN_ROUTING_PROFILES_FILE`):
+
+     ```json
+     {
+       "profiles": { "light": ["argon", "hydrogen", "flash"], "engineering": ["hydrogen", "argon", "flash"] },
+       "default": "light",
+       "roleTwins": { "qa": "<id do agente Claude de QA>", "default": "<id do agente Claude engenheiro>" },
+       "reviewerTwin": "<id do agente Claude de QA>",
+       "agents": {
+         "<id do agente Google>": { "name": "Kraken Forge", "profile": "engineering", "claudeTwin": "<id opcional>" }
+       }
+     }
+     ```
+
+   - Gêmeo escolhido sem intervenção humana: `agents[id].claudeTwin` > `roleTwins[<papel do agente>]` > `roleTwins.default`. O papel vem de `GET /api/agents/me`.
+   - Revisor durante a indisponibilidade do pool Google: `reviewerTwin` > `roleTwins.qa`.
+   - O handoff usa a API do Paperclip com o token do run (`PATCH /api/issues/:id` com `X-Paperclip-Run-Id`): reatribui a issue, coloca em `todo` e posta um comentário de handoff na mesma transação. Isso gera wakeup do gêmeo e activity log; **não há SQL direto**.
+   - O comentário instrui o gêmeo a continuar de onde parou sem pedir confirmação ao board, informa quem revisa e quando a cota Google deve voltar, para que o gêmeo não fique gastando cota perguntando o que fazer.
+   - Com handoff feito, o run do agente Google termina com código `0`. Sem gêmeo configurado ou sem acesso à API, sai com código `3`.
+
+5. **Variáveis de caminho (úteis para testes)**: `KRAKEN_POOL_DIR` (padrão `/paperclip/accounts`), `KRAKEN_SHARED_GEMINI_DIR` (padrão `/paperclip/.gemini`), `KRAKEN_AGY_BIN` (padrão `/usr/local/bin/agy`).
 
 ---
 
