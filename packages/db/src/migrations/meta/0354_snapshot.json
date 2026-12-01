@@ -1,6 +1,6 @@
 {
-  "id": "cbf5e62c-5703-41fb-ac18-2df56eefc951",
-  "prevId": "72f92f9d-5e5f-4127-ae11-b995dda16188",
+  "id": "e3ef7d22-be4f-49fa-b3bc-ce91cfca8495",
+  "prevId": "c2924a97-9a78-4207-8e5b-dd3c2ef4560b",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -41046,6 +41046,100 @@
       },
       "isRLSEnabled": false
     },
+    "public.model_tier_overrides": {
+      "name": "model_tier_overrides",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "model_id": {
+          "name": "model_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "tier": {
+          "name": "tier",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "updated_by_user_id": {
+          "name": "updated_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "model_tier_overrides_company_model_idx": {
+          "name": "model_tier_overrides_company_model_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "model_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "model_tier_overrides_company_id_companies_id_fk": {
+          "name": "model_tier_overrides_company_id_companies_id_fk",
+          "tableFrom": "model_tier_overrides",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.native_run_finalizations": {
       "name": "native_run_finalizations",
       "schema": "",
@@ -60844,6 +60938,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "grant_id": {
+          "name": "grant_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "generation": {
           "name": "generation",
           "type": "integer",
@@ -60932,14 +61032,38 @@
           "primaryKey": false,
           "notNull": false
         },
+        "qualification_started_at": {
+          "name": "qualification_started_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "qualification_expires_at": {
           "name": "qualification_expires_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },
+        "deadline_enforced_at": {
+          "name": "deadline_enforced_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cadence_evidence_incomplete_at": {
+          "name": "cadence_evidence_incomplete_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "cleanup_expires_at": {
           "name": "cleanup_expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "detector_removal_requested_at": {
+          "name": "detector_removal_requested_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -61008,6 +61132,22 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "muse_bindings_active_grant_uq": {
+          "name": "muse_bindings_active_grant_uq",
+          "columns": [
+            {
+              "expression": "grant_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"muse_agent_bindings\".\"revoked_at\" IS NULL AND \"muse_agent_bindings\".\"grant_id\" IS NOT NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -61035,6 +61175,19 @@
             "id"
           ],
           "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "muse_agent_bindings_grant_id_mcp_oauth_grants_id_fk": {
+          "name": "muse_agent_bindings_grant_id_mcp_oauth_grants_id_fk",
+          "tableFrom": "muse_agent_bindings",
+          "tableTo": "mcp_oauth_grants",
+          "columnsFrom": [
+            "grant_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         }
       },
@@ -61498,6 +61651,19 @@
           "primaryKey": false,
           "notNull": true
         },
+        "signal_attempt": {
+          "name": "signal_attempt",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "signal_notified_at": {
+          "name": "signal_notified_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "source_event_id": {
           "name": "source_event_id",
           "type": "text",
@@ -61673,6 +61839,20 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
+        },
+        "timestamps": {
+          "name": "timestamps",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        },
+        "incomplete": {
+          "name": "incomplete",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
         },
         "contacts": {
           "name": "contacts",
@@ -62053,6 +62233,12 @@
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
+        },
+        "continuation_receipt_id": {
+          "name": "continuation_receipt_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
         },
         "digest": {
           "name": "digest",

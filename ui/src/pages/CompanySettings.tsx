@@ -30,6 +30,7 @@ import {
 } from "../components/agent-config-primitives";
 import { InstanceGeneralSettings } from "./InstanceGeneralSettings";
 import { DecisionModelSettingsSection } from "../components/decision-models/DecisionModelSettings";
+import { ModelCatalogSection } from "../components/model-catalog/ModelCatalogSection";
 import { useFastResponsesEnabled } from "../hooks/useFastResponsesEnabled";
 
 export function CompanySettings() {
@@ -374,6 +375,8 @@ export function CompanySettings() {
       {fastResponses.loaded && !fastResponses.enabled && (
         <DecisionModelSettingsSection key={selectedCompanyId} companyId={selectedCompanyId!} />
       )}
+
+      <ModelCatalogSection key={`model-catalog-${selectedCompanyId}`} companyId={selectedCompanyId!} />
 
       <InstanceGeneralSettings embedded />
 

@@ -26,6 +26,7 @@ const apiPrefixes: Record<string, string> = {
   "ai-connections.ts": "/api",
   "decision-models.ts": "/api",
   "fast-responses.ts": "/api",
+  "model-catalog.ts": "/api",
   "attention.ts": "/api",
   "approvals.ts": "/api",
   "assets.ts": "/api",
