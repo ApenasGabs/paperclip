@@ -27,3 +27,29 @@ it("allows retry after a public catalog failure", async () => {
   await expect(listOpenRouterModels()).rejects.toThrow("Retry or enter a model ID manually");
   await expect(listOpenRouterModels()).resolves.toEqual([]);
 });
+
+it("indexes OpenRouter list prices by provider-native model id", async () => {
+  const { buildOpenRouterPricingIndex, openRouterPricingKey, listOpenRouterPricing } = await import("./openrouter-models.js");
+  const index = buildOpenRouterPricingIndex([
+    { id: "anthropic/claude-sonnet-9.1", pricing: { prompt: "0.000003", completion: "0.000015" } },
+    { id: "anthropic/claude-sonnet-9.1:thinking", pricing: { prompt: "0.000009", completion: "0.00009" } },
+    { id: "google/gemini-4-xenon:free", pricing: { prompt: "0", completion: "0" } },
+    { id: "openrouter/auto", pricing: { prompt: "-1", completion: "-1" } },
+    { id: "z-ai/glm-5", pricing: { prompt: "0", completion: "0.000002" } },
+    { id: "openai/gpt-9", name: "no pricing" },
+  ]);
+  expect([...index.keys()]).toEqual(["anthropic:claude-sonnet-9-1"]);
+  expect(index.get(openRouterPricingKey("anthropic", "claude-sonnet-9-1-20261101"))).toEqual({
+    pricing: { inputPerMTok: 3, outputPerMTok: 15 },
+    openRouterId: "anthropic/claude-sonnet-9.1",
+  });
+
+  const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ data: [
+    { id: "google/gemini-4-xenon", name: "Xenon", pricing: { prompt: "0.0000001", completion: "0.0000004" } },
+  ] }) });
+  vi.stubGlobal("fetch", fetch);
+  const { listOpenRouterModels } = await import("./openrouter-models.js");
+  expect((await listOpenRouterPricing()).get("google:gemini-4-xenon")?.pricing).toEqual({ inputPerMTok: 0.1, outputPerMTok: 0.4 });
+  expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/google/gemini-4-xenon", label: "Xenon" }]);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
