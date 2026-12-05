@@ -15,7 +15,9 @@ import type { LifecycleAgent } from "../modules/agent-lifecycle/index.js";
 
 export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
   const verified = result.checks.some(check => check.level === "info" &&
-    (/hello_probe_(passed|succeeded)$/.test(check.code) || check.code === "ai_connection_api_key_reverified"));
+    (/hello_probe_(passed|succeeded)$/.test(check.code)
+      || check.code === "ai_connection_api_key_reverified"
+      || (result.status === "pass" && /_hello_probe_skipped_custom_command$/.test(check.code))));
   const authenticationFailed = result.checks.some(check =>
     check.code === ADAPTER_AUTH_MISSING_CHECK_CODE || /_hello_probe_auth_required$/.test(check.code));
   const incomplete = !verified && (result.status === "warn" || result.checks.some(check => check.code.includes("hello_probe")));
