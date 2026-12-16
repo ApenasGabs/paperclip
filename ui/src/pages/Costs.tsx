@@ -670,7 +670,12 @@ export function Costs({
                 {hasApiEquivalentEstimate && spendData && (
                   <MetricTile
                     label="Est. API equivalent"
-                    value={`≈ ${formatCents(spendData.summary.estimatedApiCostCents ?? 0)}`}
+                    value={
+                      (spendData.summary.estimatedApiCostCents ?? 0) === 0 &&
+                      (spendData.summary.estimatedApiCostUnpricedEventCount ?? 0) > 0
+                        ? "—"
+                        : `≈\u00A0${formatCents(spendData.summary.estimatedApiCostCents ?? 0)}`
+                    }
                     title={API_EQUIVALENT_ESTIMATE_HINT}
                     subtitle={
                       <div className="space-y-1">

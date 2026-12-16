@@ -321,6 +321,34 @@ describeEmbeddedPostgres("dashboard service", () => {
       {
         companyId,
         agentId,
+        provider: "openai",
+        biller: "openai",
+        billingType: "subscription_included",
+        model: "gpt-5.6-terra",
+        inputTokens: 1_000,
+        cachedInputTokens: 0,
+        outputTokens: 500,
+        costCents: "0.0000000",
+        costStatus: "unpriced",
+        occurredAt: inCurrentMonth,
+      },
+      {
+        companyId,
+        agentId,
+        provider: "anthropic",
+        biller: "anthropic",
+        billingType: "metered_api",
+        model: "claude-sonnet-4-6-20260101",
+        inputTokens: 500_000,
+        cachedInputTokens: 0,
+        outputTokens: 50_000,
+        costCents: "325.0000000",
+        costStatus: "exact",
+        occurredAt: inCurrentMonth,
+      },
+      {
+        companyId,
+        agentId,
         provider: "anthropic",
         biller: "anthropic",
         billingType: "subscription_included",
@@ -335,9 +363,9 @@ describeEmbeddedPostgres("dashboard service", () => {
     ]);
 
     const summary = await dashboardService(db).summary(companyId);
-    expect(summary.costs.monthSpendCents).toBe(0);
+    expect(summary.costs.monthSpendCents).toBe(325);
     expect(summary.costs.monthEstimatedApiCostCents).toBe(510);
     expect(summary.costs.monthEstimatedApiCostCentsExact).toBe("510.0000000");
-    expect(summary.costs.monthEstimatedApiCostUnpricedEventCount).toBe(0);
+    expect(summary.costs.monthEstimatedApiCostUnpricedEventCount).toBe(1);
   });
 });
