@@ -423,19 +423,43 @@ export function Dashboard() {
                 </span>
               }
             />
-            <MetricCard
-              icon={DollarSign}
-              value={formatCents(data.costs.monthSpendCents)}
-              label="Month Spend"
-              to="/costs"
-              description={
-                <span>
-                  {data.costs.monthBudgetCents > 0
-                    ? `${data.costs.monthUtilizationPercent}% of ${formatCents(data.costs.monthBudgetCents)} budget`
-                    : "Unlimited budget"}
-                </span>
-              }
-            />
+            {(() => {
+              const monthEstimatedApiCostCents = data.costs.monthEstimatedApiCostCents ?? 0;
+              const showEstimatedAsHeadline =
+                data.costs.monthSpendCents === 0 && monthEstimatedApiCostCents > 0;
+              const budgetSummary =
+                data.costs.monthBudgetCents > 0
+                  ? `${data.costs.monthUtilizationPercent}% of ${formatCents(data.costs.monthBudgetCents)} budget`
+                  : "Unlimited budget";
+              return (
+                <MetricCard
+                  icon={DollarSign}
+                  value={
+                    showEstimatedAsHeadline
+                      ? `≈ ${formatCents(monthEstimatedApiCostCents)}`
+                      : formatCents(data.costs.monthSpendCents)
+                  }
+                  label={showEstimatedAsHeadline ? "Month Spend (API eq.)" : "Month Spend"}
+                  to="/costs"
+                  description={
+                    <span>
+                      {showEstimatedAsHeadline ? (
+                        <>
+                          {formatCents(data.costs.monthSpendCents)} billed · API equivalent (est.)
+                          {data.costs.monthBudgetCents > 0 ? ` · ${budgetSummary}` : ""}
+                        </>
+                      ) : monthEstimatedApiCostCents > 0 ? (
+                        <>
+                          {budgetSummary} · ≈ {formatCents(monthEstimatedApiCostCents)} API eq. (est.)
+                        </>
+                      ) : (
+                        budgetSummary
+                      )}
+                    </span>
+                  }
+                />
+              );
+            })()}
             <MetricCard
               icon={ShieldCheck}
               value={data.pendingApprovals + data.budgets.pendingApprovals}

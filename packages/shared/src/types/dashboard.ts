@@ -42,6 +42,9 @@ export interface DashboardSummary {
     monthSpendCents: number;
     monthBudgetCents: number;
     monthUtilizationPercent: number;
+    monthEstimatedApiCostCents?: number;
+    monthEstimatedApiCostCentsExact?: string;
+    monthEstimatedApiCostUnpricedEventCount?: number;
   };
   pendingApprovals: number;
   budgets: {

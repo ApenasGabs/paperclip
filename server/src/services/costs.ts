@@ -15,7 +15,7 @@ import { resolveCostDateRange, type CostDateRange } from "./cost-date-range.js";
 export type { CostDateRange } from "./cost-date-range.js";
 
 const METERED_BILLING_TYPE = "metered_api";
-const SUBSCRIPTION_INCLUDED_BILLING_TYPE = "subscription_included";
+export const SUBSCRIPTION_INCLUDED_BILLING_TYPE = "subscription_included";
 const SUBSCRIPTION_BILLING_TYPES = ["subscription_included", "subscription_overage"] as const;
 
 // Pre-receipt Codex events stored cache reads inside input; Pi/OpenCode used
@@ -64,7 +64,7 @@ function sumAsNumber(column: typeof costEvents.costCents | typeof costEvents.inp
 
 // Token sums per provider + model for subscription-included events; pair with
 // groupBy(<dimension>, provider, model) and estimatesByKey.
-const apiEquivalentColumns = {
+export const apiEquivalentColumns = {
   provider: costEvents.provider,
   model: costEvents.model,
   inputTokens: sumAsNumber(ordinaryInputTokens),
