@@ -3,6 +3,11 @@ import type { Db } from "@paperclipai/db";
 import { agents, approvals, companies, costEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { notFound } from "../errors.js";
 import { budgetService } from "./budgets.js";
+import {
+  apiEquivalentColumns,
+  estimateApiEquivalentCost,
+  SUBSCRIPTION_INCLUDED_BILLING_TYPE,
+} from "./costs.js";
 import { executionIssueCondition } from "./issue-visibility.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
@@ -87,9 +92,11 @@ export function dashboardService(db: Db) {
       const monthStart = getUtcMonthStart(now);
       const runActivityDays = getRecentUtcDateKeys(now, DASHBOARD_RUN_ACTIVITY_DAYS);
       const runActivityStart = new Date(`${runActivityDays[0]}T00:00:00.000Z`);
-      const [{ monthSpend }] = await retryIdempotentDatabaseOperation(() => db
+      const monthCostRows = await retryIdempotentDatabaseOperation(() => db
         .select({
           monthSpend: sql<number>`coalesce(sum(${costEvents.costCents}), 0)::double precision`,
+          billingType: costEvents.billingType,
+          ...apiEquivalentColumns,
         })
         .from(costEvents)
         .where(
@@ -98,9 +105,16 @@ export function dashboardService(db: Db) {
             gte(costEvents.occurredAt, monthStart),
             lte(costEvents.occurredAt, now),
           ),
-        ));
+        )
+        .groupBy(costEvents.billingType, costEvents.provider, costEvents.model));
 
-      const monthSpendCents = Number(monthSpend);
+      const monthSpendCents = monthCostRows.reduce(
+        (sum, row) => sum + Number(row.monthSpend ?? 0),
+        0,
+      );
+      const monthApiEquivalent = estimateApiEquivalentCost(
+        monthCostRows.filter((row) => row.billingType === SUBSCRIPTION_INCLUDED_BILLING_TYPE),
+      );
       // Per-day run breakdown. A run is "recovered" when its retry chain later
       // succeeded (recovered_runs = all ancestors of a succeeded retry), so a
       // restart-killed run whose retry succeeded is pulled out of the headline
@@ -202,6 +216,9 @@ export function dashboardService(db: Db) {
           monthSpendCents,
           monthBudgetCents: company.budgetMonthlyCents,
           monthUtilizationPercent: Number(utilization.toFixed(2)),
+          monthEstimatedApiCostCents: monthApiEquivalent.estimatedApiCostCents,
+          monthEstimatedApiCostCentsExact: monthApiEquivalent.estimatedApiCostCentsExact,
+          monthEstimatedApiCostUnpricedEventCount: monthApiEquivalent.estimatedApiCostUnpricedEventCount,
         },
         pendingApprovals,
         budgets: {

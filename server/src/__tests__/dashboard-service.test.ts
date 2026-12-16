@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
+import { agents, companies, costEvents, createDb, heartbeatRuns } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -48,6 +48,7 @@ describeEmbeddedPostgres("dashboard service", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(costEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agents);
     await db.delete(companies);
@@ -273,5 +274,98 @@ describeEmbeddedPostgres("dashboard service", () => {
     });
     // process_lost kills that recovered must not leak into the failed breakdown.
     expect(bucket?.failedByErrorCode.process_lost).toBeUndefined();
+  });
+
+  it("includes current-month subscription API-equivalent cost estimate without altering billed spend", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const now = new Date();
+    const monthStart = getUtcMonthStart(now);
+    const inCurrentMonth = new Date(monthStart.getTime() + 60_000);
+    const previousMonth = new Date(monthStart.getTime() - 24 * 60 * 60 * 1000);
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Subscription Co",
+      issuePrefix: `S${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "SubAgent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "claude_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    await db.insert(costEvents).values([
+      {
+        companyId,
+        agentId,
+        provider: "anthropic",
+        biller: "anthropic",
+        billingType: "subscription_included",
+        model: "claude-sonnet-4-6-20260101",
+        inputTokens: 1_000_000,
+        cachedInputTokens: 2_000_000,
+        outputTokens: 100_000,
+        costCents: "0.0000000",
+        costStatus: "unpriced",
+        occurredAt: inCurrentMonth,
+      },
+      {
+        companyId,
+        agentId,
+        provider: "openai",
+        biller: "openai",
+        billingType: "subscription_included",
+        model: "gpt-5.6-terra",
+        inputTokens: 1_000,
+        cachedInputTokens: 0,
+        outputTokens: 500,
+        costCents: "0.0000000",
+        costStatus: "unpriced",
+        occurredAt: inCurrentMonth,
+      },
+      {
+        companyId,
+        agentId,
+        provider: "anthropic",
+        biller: "anthropic",
+        billingType: "metered_api",
+        model: "claude-sonnet-4-6-20260101",
+        inputTokens: 500_000,
+        cachedInputTokens: 0,
+        outputTokens: 50_000,
+        costCents: "325.0000000",
+        costStatus: "exact",
+        occurredAt: inCurrentMonth,
+      },
+      {
+        companyId,
+        agentId,
+        provider: "anthropic",
+        biller: "anthropic",
+        billingType: "subscription_included",
+        model: "claude-sonnet-4-6-20260101",
+        inputTokens: 1_000_000,
+        cachedInputTokens: 0,
+        outputTokens: 100_000,
+        costCents: "0.0000000",
+        costStatus: "unpriced",
+        occurredAt: previousMonth,
+      },
+    ]);
+
+    const summary = await dashboardService(db).summary(companyId);
+    expect(summary.costs.monthSpendCents).toBe(325);
+    expect(summary.costs.monthEstimatedApiCostCents).toBe(510);
+    expect(summary.costs.monthEstimatedApiCostCentsExact).toBe("510.0000000");
+    expect(summary.costs.monthEstimatedApiCostUnpricedEventCount).toBe(1);
   });
 });

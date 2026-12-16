@@ -97,14 +97,16 @@ function MetricTile({
   value,
   subtitle,
   icon: Icon,
+  title,
 }: {
   label: string;
   value: string;
   subtitle: ReactNode;
   icon: ComponentType<{ className?: string }>;
+  title?: string;
 }) {
   return (
-    <Card className="block p-4">
+    <Card className="block p-4" title={title}>
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
           <div className="text-(length:--text-micro) uppercase tracking-(--tracking-eyebrow) text-muted-foreground">{label}</div>
@@ -648,51 +650,83 @@ export function Costs({
               Finance headline totals are USD only. Other currencies are listed separately; no exchange-rate conversion is applied.
             </p>
           )}
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
-            <MetricTile
-              label="API spend"
-              value={subscriptions ? subscriptions.api.unpricedEventCount === subscriptions.api.eventCount && subscriptions.api.eventCount > 0 ? "—" : formatCents(Number(subscriptions.api.costCents)) : "—"}
-              subtitle={subscriptions ? <div className="space-y-1">
-                <CostEstimateLabel eventCount={subscriptions.api.eventCount} estimatedEventCount={subscriptions.api.estimatedEventCount} />
-                <div><SubscriptionTokenUsage usage={subscriptions.api} /></div>
-              </div> : subscriptionError ? "API usage is unavailable" : "API usage is loading"}
-              icon={DollarSign}
-            />
-            <SubscriptionCostCard key={companyId} companyId={companyId} report={subscriptions} error={subscriptionError} onChanged={invalidateSubscriptions} />
-            <MetricTile
-              label="Budget"
-              value={activeBudgetIncidents.length > 0 ? String(activeBudgetIncidents.length) : (
-                spendData?.summary.budgetCents && spendData.summary.budgetCents > 0
-                  ? preset === "mtd" ? `${spendData.summary.utilizationPercent}%` : formatCents(spendData.summary.budgetCents)
-                  : "Open"
-              )}
-              subtitle={
-                activeBudgetIncidents.length > 0
-                  ? `${budgetData?.pausedAgentCount ?? 0} agents paused · ${budgetData?.pausedProjectCount ?? 0} projects paused`
-                  : spendData?.summary.budgetCents && spendData.summary.budgetCents > 0
-                    ? preset === "mtd" ? `${formatCents(spendData.summary.spendCents)} of ${formatCents(spendData.summary.budgetCents)} this month` : "Monthly limit"
-                    : "No monthly cap configured"
-              }
-              icon={Coins}
-            />
-            <MetricTile
-              label="Recorded charges"
-              value={financeData ? formatCents(financeData.summary.netCents) : "—"}
-              subtitle={financeData ? (
-                <>
-                  <span className="block whitespace-nowrap">{formatCents(financeData.summary.debitCents)} debits</span>
-                  <span className="block whitespace-nowrap">{formatCents(financeData.summary.creditCents)} credits</span>
-                </>
-              ) : "Financial data unavailable"}
-              icon={ReceiptText}
-            />
-            <MetricTile
-              label="Finance events"
-              value={financeData ? String(financeData.summary.eventCount) : "—"}
-              subtitle={financeData ? `${formatCents(financeData.summary.estimatedDebitCents)} estimated in range` : "Financial data unavailable"}
-              icon={ArrowUpRight}
-            />
-          </div>
+          {(() => {
+            const hasApiEquivalentEstimate =
+              Boolean(spendData) &&
+              ((spendData?.summary.estimatedApiCostCents ?? 0) > 0 ||
+                (spendData?.summary.estimatedApiCostUnpricedEventCount ?? 0) > 0);
+            return (
+              <div className={hasApiEquivalentEstimate ? "grid gap-3 sm:grid-cols-2 lg:grid-cols-3" : "grid gap-3 sm:grid-cols-2 xl:grid-cols-5"}>
+                <MetricTile
+                  label="API spend"
+                  value={subscriptions ? subscriptions.api.unpricedEventCount === subscriptions.api.eventCount && subscriptions.api.eventCount > 0 ? "—" : formatCents(Number(subscriptions.api.costCents)) : "—"}
+                  subtitle={subscriptions ? <div className="space-y-1">
+                    <CostEstimateLabel eventCount={subscriptions.api.eventCount} estimatedEventCount={subscriptions.api.estimatedEventCount} />
+                    <div><SubscriptionTokenUsage usage={subscriptions.api} /></div>
+                  </div> : subscriptionError ? "API usage is unavailable" : "API usage is loading"}
+                  icon={DollarSign}
+                />
+                <SubscriptionCostCard key={companyId} companyId={companyId} report={subscriptions} error={subscriptionError} onChanged={invalidateSubscriptions} />
+                {hasApiEquivalentEstimate && spendData && (
+                  <MetricTile
+                    label="Est. API equivalent"
+                    value={
+                      (spendData.summary.estimatedApiCostCents ?? 0) === 0 &&
+                      (spendData.summary.estimatedApiCostUnpricedEventCount ?? 0) > 0
+                        ? "—"
+                        : `≈\u00A0${formatCents(spendData.summary.estimatedApiCostCents ?? 0)}`
+                    }
+                    title={API_EQUIVALENT_ESTIMATE_HINT}
+                    subtitle={
+                      <div className="space-y-1">
+                        <div>At API list prices (not billed)</div>
+                        {subscriptions ? (
+                          <div><SubscriptionTokenUsage usage={subscriptions.subscription} /></div>
+                        ) : null}
+                        {(spendData.summary.estimatedApiCostUnpricedEventCount ?? 0) > 0 ? (
+                          <div>{spendData.summary.estimatedApiCostUnpricedEventCount} without rate</div>
+                        ) : null}
+                      </div>
+                    }
+                    icon={DollarSign}
+                  />
+                )}
+                <MetricTile
+                  label="Budget"
+                  value={activeBudgetIncidents.length > 0 ? String(activeBudgetIncidents.length) : (
+                    spendData?.summary.budgetCents && spendData.summary.budgetCents > 0
+                      ? preset === "mtd" ? `${spendData.summary.utilizationPercent}%` : formatCents(spendData.summary.budgetCents)
+                      : "Open"
+                  )}
+                  subtitle={
+                    activeBudgetIncidents.length > 0
+                      ? `${budgetData?.pausedAgentCount ?? 0} agents paused · ${budgetData?.pausedProjectCount ?? 0} projects paused`
+                      : spendData?.summary.budgetCents && spendData.summary.budgetCents > 0
+                        ? preset === "mtd" ? `${formatCents(spendData.summary.spendCents)} of ${formatCents(spendData.summary.budgetCents)} this month` : "Monthly limit"
+                        : "No monthly cap configured"
+                  }
+                  icon={Coins}
+                />
+                <MetricTile
+                  label="Recorded charges"
+                  value={financeData ? formatCents(financeData.summary.netCents) : "—"}
+                  subtitle={financeData ? (
+                    <>
+                      <span className="block whitespace-nowrap">{formatCents(financeData.summary.debitCents)} debits</span>
+                      <span className="block whitespace-nowrap">{formatCents(financeData.summary.creditCents)} credits</span>
+                    </>
+                  ) : "Financial data unavailable"}
+                  icon={ReceiptText}
+                />
+                <MetricTile
+                  label="Finance events"
+                  value={financeData ? String(financeData.summary.eventCount) : "—"}
+                  subtitle={financeData ? `${formatCents(financeData.summary.estimatedDebitCents)} estimated in range` : "Financial data unavailable"}
+                  icon={ArrowUpRight}
+                />
+              </div>
+            );
+          })()}
           {subscriptions && Number(subscriptions.subscription.costCents) > 0 && <p className="text-sm text-muted-foreground">Subscription accounts also have {formatCents(Number(subscriptions.subscription.costCents))} in recorded usage charges for this period, separate from monthly fees.</p>}
           {spendData && ((spendData.summary.estimatedApiCostCents ?? 0) > 0 || (spendData.summary.estimatedApiCostUnpricedEventCount ?? 0) > 0) && <p className="text-sm text-muted-foreground" title={API_EQUIVALENT_ESTIMATE_HINT}>
             Subscription-included usage would cost an estimated {formatCents(spendData.summary.estimatedApiCostCents ?? 0)} at API list prices. This is an estimate, not billed spend, and is excluded from totals and budgets.

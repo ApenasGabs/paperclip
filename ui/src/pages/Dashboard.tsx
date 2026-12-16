@@ -20,6 +20,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
 import { MetricCard } from "../components/MetricCard";
+import { API_EQUIVALENT_ESTIMATE_HINT } from "../components/ApiEquivalentEstimate";
 import { EmptyState } from "../components/EmptyState";
 import { StatusIcon } from "../components/StatusIcon";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
@@ -35,7 +36,7 @@ import { PageSkeleton } from "../components/PageSkeleton";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { InlineBanner } from "../components/InlineBanner";
-import type { Agent, Issue } from "@paperclipai/shared";
+import type { Agent, DashboardSummary, Issue } from "@paperclipai/shared";
 import { PluginSlotOutlet } from "@/plugins/slots";
 import { SmokeLabDashboardCard } from "../components/SmokeLabDashboardCard";
 
@@ -68,6 +69,53 @@ export function derivePausedAgentBanner(agents: Agent[] | undefined): PausedAgen
   }
   if (agents.every((agent) => agent.status === "paused")) return { kind: "all-paused" };
   return null;
+}
+
+export interface MonthSpendCardModel {
+  value: string;
+  label: string;
+  description: string;
+  title?: string;
+}
+
+export function deriveMonthSpendCard(costs: DashboardSummary["costs"]): MonthSpendCardModel {
+  const monthEstimatedApiCostCents = costs.monthEstimatedApiCostCents ?? 0;
+  const unpricedCount = costs.monthEstimatedApiCostUnpricedEventCount ?? 0;
+  const hasSubscriptionEstimate = monthEstimatedApiCostCents > 0 || unpricedCount > 0;
+  const budgetSummary =
+    costs.monthBudgetCents > 0
+      ? `${costs.monthUtilizationPercent}% of ${formatCents(costs.monthBudgetCents)} budget`
+      : "Unlimited budget";
+  const unpricedSuffix = unpricedCount > 0 ? ` · ${unpricedCount} without rate` : "";
+
+  if (costs.monthSpendCents === 0 && monthEstimatedApiCostCents > 0) {
+    const budgetPart = costs.monthBudgetCents > 0 ? ` · ${budgetSummary}` : "";
+    return {
+      value: `≈\u00A0${formatCents(monthEstimatedApiCostCents)}`,
+      label: "Month Spend (API eq.)",
+      description: `${formatCents(costs.monthSpendCents)} billed · API equivalent (est.)${unpricedSuffix}${budgetPart}`,
+      title: API_EQUIVALENT_ESTIMATE_HINT,
+    };
+  }
+
+  if (hasSubscriptionEstimate) {
+    const estimatePart =
+      monthEstimatedApiCostCents > 0
+        ? ` · ≈\u00A0${formatCents(monthEstimatedApiCostCents)} API eq. (est.)`
+        : "";
+    return {
+      value: formatCents(costs.monthSpendCents),
+      label: "Month Spend",
+      description: `${budgetSummary}${estimatePart}${unpricedSuffix}`,
+      title: API_EQUIVALENT_ESTIMATE_HINT,
+    };
+  }
+
+  return {
+    value: formatCents(costs.monthSpendCents),
+    label: "Month Spend",
+    description: budgetSummary,
+  };
 }
 
 export function Dashboard() {
@@ -423,19 +471,19 @@ export function Dashboard() {
                 </span>
               }
             />
-            <MetricCard
-              icon={DollarSign}
-              value={formatCents(data.costs.monthSpendCents)}
-              label="Month Spend"
-              to="/costs"
-              description={
-                <span>
-                  {data.costs.monthBudgetCents > 0
-                    ? `${data.costs.monthUtilizationPercent}% of ${formatCents(data.costs.monthBudgetCents)} budget`
-                    : "Unlimited budget"}
-                </span>
-              }
-            />
+            {(() => {
+              const monthSpendCard = deriveMonthSpendCard(data.costs);
+              return (
+                <MetricCard
+                  icon={DollarSign}
+                  value={monthSpendCard.value}
+                  label={monthSpendCard.label}
+                  title={monthSpendCard.title}
+                  to="/costs"
+                  description={<span>{monthSpendCard.description}</span>}
+                />
+              );
+            })()}
             <MetricCard
               icon={ShieldCheck}
               value={data.pendingApprovals + data.budgets.pendingApprovals}

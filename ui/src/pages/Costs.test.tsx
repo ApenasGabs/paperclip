@@ -490,6 +490,9 @@ describe("Shared Costs surfaces", () => {
     expect(projectRow.className).toContain("sm:flex-row");
     expect(projectRow.textContent).toContain("$810.00 API equivalent (est.)");
     expect(projectRow.textContent).toContain("2 without rate");
+    expect(container.textContent).toContain("Est. API equivalent");
+    expect(container.textContent).toContain("≈\u00A0$810.00");
+    expect(container.textContent).toContain("At API list prices (not billed)");
     expect(container.textContent).toContain("Subscription-included usage would cost an estimated $810.00 at API list prices");
     expect(container.textContent).toContain("2 events use models without a published rate and are not included.");
 
@@ -499,6 +502,21 @@ describe("Shared Costs surfaces", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("1 event uses models without a published rate and is not included."));
     });
+
+    costsApiMocks.summary.mockResolvedValue({ spendCents: 0, budgetCents: 0, pricingComplete: true,
+      estimatedApiCostCents: 0, estimatedApiCostUnpricedEventCount: 2 });
+    await act(async () => { await queryClient.invalidateQueries(); });
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("Est. API equivalent");
+        expect(container.textContent).not.toContain("≈\u00A0$0.00");
+      });
+    });
+    const estTile = [...container.querySelectorAll('[data-slot="card"]')].find((el) =>
+      el.textContent?.includes("Est. API equivalent"),
+    );
+    expect(estTile?.textContent).toContain("—");
+    expect(estTile?.textContent).toContain("2 without rate");
     queryClient.clear();
   });
 
@@ -514,6 +532,7 @@ describe("Shared Costs surfaces", () => {
     });
     const streamlined = name === "streamlined";
     expect(container.querySelector(streamlined ? "h2" : "h1")?.textContent).toBe("Costs");
+    expect(container.textContent).not.toContain("Est. API equivalent");
     if (streamlined) {
       expect(container.querySelector("h1")).toBeNull();
       expect(setBreadcrumbsMock).not.toHaveBeenCalled();
