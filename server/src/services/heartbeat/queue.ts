@@ -232,7 +232,7 @@ export const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = [
   "scheduled_retry",
 ] as const;
 
-const TIMER_ACTIONABLE_ISSUE_STATUSES = ["todo", "in_progress"] as const;
+const TIMER_ACTIONABLE_ISSUE_STATUSES = ["todo", "in_progress", "in_review"] as const;
 
 export class ChatControlRecoveryUnresolvedError extends Error {
   constructor() {
@@ -2601,7 +2601,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     ) {
       await writeSkippedHeartbeatRequest("heartbeat.timer.no_actionable_work", {
         reason:
-          "No assigned todo or in_progress issue requires this agent before timer adapter invocation.",
+          "No assigned todo, in_progress, or in_review issue requires this agent before timer adapter invocation.",
       });
       await markTimerHeartbeatChecked(agentId, source);
       return null;
